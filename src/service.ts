@@ -97,6 +97,11 @@ import {
 } from "./runtime/attempt.js";
 import { remainingTotalTokens } from "./runtime/budget.js";
 import { type HostToolDeclaration, hostToolMap } from "./runtime/host-tools.js";
+import {
+	type LiveRunSnapshot,
+	LiveRunTracker,
+	SUBAGENT_LIVE_CHANNEL,
+} from "./runtime/live-stream.js";
 import { createFinalAnswerController } from "./runtime/structured-output.js";
 import type { VmCapacityManager } from "./sandbox/capacity.js";
 import type { WarmCheckpointOptions } from "./sandbox/gondolin.js";
@@ -350,6 +355,8 @@ export type SubagentService = {
 		options?: { cursor?: string; limit?: number; tail?: number },
 	): Promise<RunLogPage>;
 	subscribe(listener: (event: RunObservation) => void): () => void;
+	getLiveState(runId: RunId): LiveRunSnapshot | undefined;
+	subscribeLive(listener: (snapshot: LiveRunSnapshot) => void): () => void;
 	prune(options?: {
 		dryRun?: boolean;
 		maxAgeMs?: number;
@@ -897,6 +904,44 @@ export async function createSubagentService(options: {
 	const preflights = new Map<string, PreparedPreflight>();
 	const runs = new Map<string, ActiveRun>();
 	const observers = new Set<(event: RunObservation) => void>();
+	const liveObservers = new Set<(snapshot: LiveRunSnapshot) => void>();
+	const liveTrackers = new Map<RunId, LiveRunTracker>();
+	const MAX_LIVE_TRACKERS = 64;
+	const emitLive = (snapshot: LiveRunSnapshot) => {
+		for (const listener of liveObservers) {
+			try {
+				listener(snapshot);
+			} catch {
+				// Live UI observation must never alter lifecycle authority.
+			}
+		}
+		try {
+			options.events?.emit(SUBAGENT_LIVE_CHANNEL, snapshot);
+		} catch {
+			// Ignore observer errors on the event bus.
+		}
+	};
+	const getOrCreateLiveTracker = (
+		runId: RunId,
+		attemptId: string,
+		goal?: string,
+	): LiveRunTracker => {
+		let tracker = liveTrackers.get(runId);
+		if (!tracker) {
+			tracker = new LiveRunTracker(runId, attemptId, goal);
+			liveTrackers.set(runId, tracker);
+			if (liveTrackers.size > MAX_LIVE_TRACKERS) {
+				const oldest = liveTrackers.keys().next().value;
+				if (oldest !== undefined && oldest !== runId) {
+					liveTrackers.delete(oldest);
+				}
+			}
+		} else {
+			tracker.setAttempt(attemptId);
+		}
+		emitLive(tracker.snapshot());
+		return tracker;
+	};
 	const emit = (runId: RunId, status: RunStatus) => {
 		for (const observer of observers) {
 			try {
@@ -1335,6 +1380,11 @@ export async function createSubagentService(options: {
 			const abort = new AbortController();
 			let active: ActiveRun | undefined;
 			let pendingControl: AttemptControl | undefined;
+			const tracker = getOrCreateLiveTracker(
+				input.plan.runId,
+				input.plan.attemptId,
+				input.plan.task.goal,
+			);
 			const rawPromise = executeAttempt({
 				plan: input.plan,
 				agent: input.agent,
@@ -1368,6 +1418,10 @@ export async function createSubagentService(options: {
 					if (active && control) active.control = control;
 					else if (active) delete active.control;
 					if (active) emit(active.plan.runId, active.status);
+				},
+				onLiveEvent(event) {
+					const snap = tracker.applySessionEvent(event);
+					if (snap) emitLive(snap);
 				},
 				signal: abort.signal,
 			});
@@ -1423,11 +1477,24 @@ export async function createSubagentService(options: {
 						}
 					}
 					emit(running.plan.runId, running.status);
+					const terminalLive = tracker.markTerminal(
+						running.status === "completed" ? "done" : "failed",
+						result.output
+							? result.output.trim().split("\n")[0]
+							: (result.error ?? running.status),
+						result.result.usage.totalTokens,
+					);
+					emitLive(terminalLive);
 					return result;
 				},
 				(error: unknown) => {
 					running.status = "cleanup-blocked";
 					emit(running.plan.runId, running.status);
+					const terminalLive = tracker.markTerminal(
+						"failed",
+						error instanceof Error ? error.message : String(error),
+					);
+					emitLive(terminalLive);
 					throw error;
 				},
 			);
@@ -1823,6 +1890,15 @@ export async function createSubagentService(options: {
 		subscribe(listener) {
 			observers.add(listener);
 			return () => observers.delete(listener);
+		},
+
+		getLiveState(runId) {
+			return liveTrackers.get(runId)?.snapshot();
+		},
+
+		subscribeLive(listener) {
+			liveObservers.add(listener);
+			return () => liveObservers.delete(listener);
 		},
 
 		listRuns,

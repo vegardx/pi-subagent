@@ -18,14 +18,16 @@ One `subagent` tool call launches one run: a fresh Pi agent session with the
 tools you grant and nothing else. The session itself runs in the host seat, so
 models and credentials never leave it; the granted filesystem and process
 tools execute inside a dedicated Gondolin micro-VM whose working directory is
-`/workspace`. The call blocks until the run terminates and returns the child's
-final answer as text, with the run id, attempt id, result, and any handoff
-reference in the tool result details.
+`/workspace`. By default the tool returns immediately once the VM is launched
+so the main session stays free while the subagent streams live progress into
+the dock and delivers its final result automatically as a follow-up turn. Pass
+`blocking: true` when you must wait synchronously for the child's final answer
+in the same tool call.
 
-There is no background mode and no fan-out. The runtime contract declares
-`background: false` and `survivesSeatExit: false`: when the seat exits, the
-active attempt is interrupted ("Seat shutdown interrupted the active
-attempt"), not continued. One call, one run, one answer.
+The runtime contract still declares `background: false` and
+`survivesSeatExit: false`: when the seat exits, active attempts are
+interrupted ("Seat shutdown interrupted the active attempt"), not continued
+after process exit.
 
 ## When a subagent is enough
 
@@ -44,7 +46,7 @@ restart, or when a human must decide something partway through.
 
 ## The tool
 
-One tool, `subagent`. Ten parameters, all but two optional.
+One tool, `subagent`. Eleven parameters, all but two optional.
 
 | Parameter | Type | Notes |
 | --- | --- | --- |
@@ -58,6 +60,7 @@ One tool, `subagent`. Ten parameters, all but two optional.
 | `contextScopes` | `global` and/or `project`, at most 2 | Default empty. |
 | `timeoutMs` | integer 1000..3600000 | Default `600000` (10 min). |
 | `memoryBytes` | integer 1073741824..4294967296, 64 MiB steps | Guest VM memory. Default `1073741824` (1 GiB), max `4294967296` (4 GiB). |
+| `blocking` | boolean | Default `false` (runs in background, delivers result automatically). Set `true` to wait synchronously. |
 
 Things that surprise people:
 

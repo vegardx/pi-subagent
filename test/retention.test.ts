@@ -20,7 +20,9 @@ const execFileAsync = promisify(execFile);
 const old = "2026-01-01T00:00:00.000Z";
 
 async function git(cwd: string, ...args: string[]): Promise<string> {
-	return (await execFileAsync("git", args, { cwd })).stdout.trim();
+	return (
+		await execFileAsync("git", ["-c", "commit.gpgsign=false", ...args], { cwd })
+	).stdout.trim();
 }
 
 async function handoffRepository(

@@ -245,6 +245,8 @@ export async function runNativeAttempt(options: {
 	/** Delivered as the restored session's first user message. */
 	resumeMessage?: string;
 	registerControl?: (control: AttemptControl | undefined) => void;
+	/** Observational live session events for host UI streaming. */
+	onLiveEvent?: (event: unknown) => void;
 	signal?: AbortSignal;
 }): Promise<AttemptExecutionResult> {
 	const attemptStartedAt = performance.now();
@@ -633,6 +635,11 @@ export async function runNativeAttempt(options: {
 			);
 		}
 		const unsubscribeBudget = session.subscribe((event) => {
+			try {
+				options.onLiveEvent?.(event);
+			} catch {
+				// Observational live streaming must never disrupt attempt execution.
+			}
 			if (event.type !== "turn_end") return;
 			const current = subtractUsage(
 				usage(session as AgentSession),
