@@ -37,6 +37,7 @@ import {
 import { registerSubagentServiceProvider } from "./service-provider.js";
 import { resolveSessionModel } from "./session-model-provider.js";
 import { readSubagentSettings } from "./settings.js";
+import { attachSubagentDockBridge } from "./ui/dock-adapter.js";
 import { formatBytes } from "./ui/format.js";
 import {
 	attentionWidgetLines,
@@ -140,6 +141,12 @@ const parameters = Type.Object({
 				"Guest VM memory in bytes: 1 GiB to 4 GiB in 64 MiB steps. Defaults to 1 GiB, right for nearly all tasks; raise it only for memory-heavy work.",
 		}),
 	),
+	blocking: Type.Optional(
+		Type.Boolean({
+			description:
+				"Wait synchronously for the subagent to finish before returning. Defaults to false so the main session stays free while the subagent runs live in the background.",
+		}),
+	),
 });
 
 function resolveThinking(
@@ -224,6 +231,9 @@ export default function piSubagentExtension(pi: ExtensionAPI): void {
 	let service: SubagentService | undefined;
 	let servicePromise: Promise<SubagentService> | undefined;
 	let widgetUnsubscribe: (() => void) | undefined;
+	let dockUnsubscribe: (() => void) | undefined;
+	let dockMounted = false;
+	const sessionRunIds = new Set<string>();
 	let active = true;
 
 	async function ensureService(
@@ -333,10 +343,19 @@ export default function piSubagentExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_start", async (_event, ctx) => {
 		if (ctx.mode !== "tui") return;
+		sessionRunIds.clear();
+		dockUnsubscribe?.();
+		dockUnsubscribe = undefined;
+		widgetUnsubscribe?.();
+		widgetUnsubscribe = undefined;
 		try {
 			const runtime = await ensureService(ctx);
 			const repositoryRoot = await currentRepositoryRoot(ctx);
-			const refresh = async () => {
+			const refreshFallbackWidget = async () => {
+				if (dockMounted) {
+					ctx.ui.setWidget("pi-subagent", undefined);
+					return;
+				}
 				const page = await runtime.listRuns({
 					...(repositoryRoot ? { repositoryRoot } : {}),
 					statuses: ["active", "stopping", "interrupted", "cleanup-blocked"],
@@ -346,8 +365,19 @@ export default function piSubagentExtension(pi: ExtensionAPI): void {
 					placement: "belowEditor",
 				});
 			};
-			await refresh();
-			widgetUnsubscribe = runtime.subscribe(() => void refresh());
+			dockUnsubscribe = attachSubagentDockBridge({
+				events: pi.events,
+				service: runtime,
+				ctx,
+				sessionOwnerId: `pi-session:${ctx.sessionManager.getSessionId()}`,
+				getTrackedRunIds: () => sessionRunIds,
+				onDockPresenceChange(mounted) {
+					dockMounted = mounted;
+					void refreshFallbackWidget();
+				},
+			});
+			await refreshFallbackWidget();
+			widgetUnsubscribe = runtime.subscribe(() => void refreshFallbackWidget());
 		} catch {
 			ctx.ui.setWidget("pi-subagent", undefined);
 		}
@@ -356,6 +386,10 @@ export default function piSubagentExtension(pi: ExtensionAPI): void {
 	pi.on("session_shutdown", async (_event, ctx) => {
 		active = false;
 		unregisterServiceProvider();
+		dockUnsubscribe?.();
+		dockUnsubscribe = undefined;
+		dockMounted = false;
+		sessionRunIds.clear();
 		widgetUnsubscribe?.();
 		widgetUnsubscribe = undefined;
 		ctx.ui.setWidget("pi-subagent", undefined);
@@ -818,11 +852,12 @@ export default function piSubagentExtension(pi: ExtensionAPI): void {
 		name: "subagent",
 		label: "Subagent",
 		description:
-			'Run one native Pi subagent in a dedicated Gondolin VM. Models and credentials stay in the host Pi seat; tool effects are confined to a read-only checkout or private Git worktree. The host may bound what a delegation is allowed to do, and a launch outside that bound is refused with a message naming the workspace mode or tool that exceeds it. Pass model "inherit" to run the delegation on the model this session is using.',
+			'Run one native Pi subagent in a dedicated Gondolin VM. Models and credentials stay in the host Pi seat; tool effects are confined to a read-only checkout or private Git worktree. Runs in the background by default so the main session stays free and streams live progress to the dock, delivering its result automatically when finished; pass blocking: true only when you must wait synchronously. The host may bound what a delegation is allowed to do, and a launch outside that bound is refused with a message naming the workspace mode or tool that exceeds it. Pass model "inherit" to run the delegation on the model this session is using.',
 		parameters,
 		renderCall(args, theme) {
+			const mode = args.blocking ? "blocking" : "background";
 			return new Text(
-				`${theme.fg("toolTitle", theme.bold("subagent"))} ${theme.fg("muted", args.agent)}`,
+				`${theme.fg("toolTitle", theme.bold("subagent"))} ${theme.fg("muted", args.agent)} ${theme.fg("dim", `(${mode})`)}`,
 				0,
 				0,
 			);
@@ -933,6 +968,80 @@ export default function piSubagentExtension(pi: ExtensionAPI): void {
 				preflight.preflightId,
 				preflight.identitySha256,
 			);
+			sessionRunIds.add(receipt.runId);
+			const isBlocking = params.blocking === true;
+
+			if (!isBlocking) {
+				// Deliver the finished result back to the main session automatically
+				// without holding the current turn hostage.
+				void client
+					.wait(receipt.runId)
+					.then((execution) => {
+						if (!active) return;
+						const status = execution.result.status;
+						const header =
+							status === "completed"
+								? `Subagent ${params.agent} (${receipt.runId}) completed.`
+								: `Subagent ${params.agent} (${receipt.runId}) ended as ${status}.`;
+						const handoffNote = execution.handoff
+							? `\n\nWorktree handoff ready (ref: ${execution.handoff.handoffRef ?? "retained"}). Switch into this agent in the dock to inspect diff/export/release, or run /subagents export-handoff ${receipt.runId.slice(0, 8)} <path>.`
+							: "";
+						const body =
+							status === "completed"
+								? execution.output.trim()
+								: (execution.error ??
+									execution.result.failure?.guidance ??
+									`Subagent ended as ${status}.`);
+						pi.sendMessage(
+							{
+								customType: "subagent-result",
+								content: `${header}\n\n${body}${handoffNote}`,
+								display: true,
+								details: {
+									runId: receipt.runId,
+									attemptId: receipt.attemptId,
+									agent: params.agent,
+									status,
+									handoff: execution.handoff,
+								},
+							},
+							{ triggerTurn: true, deliverAs: "followUp" },
+						);
+					})
+					.catch((error) => {
+						if (!active) return;
+						pi.sendMessage(
+							{
+								customType: "subagent-result",
+								content: `Subagent ${params.agent} (${receipt.runId}) failed: ${error instanceof Error ? error.message : String(error)}`,
+								display: true,
+								details: {
+									runId: receipt.runId,
+									attemptId: receipt.attemptId,
+									agent: params.agent,
+									status: "failed",
+								},
+							},
+							{ triggerTurn: true, deliverAs: "followUp" },
+						);
+					});
+
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Started background subagent ${params.agent} (${receipt.runId}). It is streaming live in the dock and will deliver its result automatically when finished.`,
+						},
+					],
+					details: {
+						runId: receipt.runId,
+						attemptId: receipt.attemptId,
+						status: receipt.status,
+						mode: "background",
+					},
+				};
+			}
+
 			onUpdate?.({
 				content: [
 					{
@@ -945,6 +1054,24 @@ export default function piSubagentExtension(pi: ExtensionAPI): void {
 					attemptId: receipt.attemptId,
 					status: receipt.status,
 				},
+			});
+			const unsubLiveUpdate = runtime.subscribeLive((snap) => {
+				if (snap.runId !== receipt.runId) return;
+				onUpdate?.({
+					content: [
+						{
+							type: "text",
+							text: `Subagent ${params.agent}: ${snap.currentActivity}`,
+						},
+					],
+					details: {
+						runId: receipt.runId,
+						attemptId: receipt.attemptId,
+						status: "active",
+						phase: snap.phase,
+						activity: snap.currentActivity,
+					},
+				});
 			});
 			const onAbort = () => void client.interrupt(receipt.runId);
 			signal?.addEventListener("abort", onAbort, { once: true });
@@ -980,6 +1107,7 @@ export default function piSubagentExtension(pi: ExtensionAPI): void {
 					},
 				};
 			} finally {
+				unsubLiveUpdate();
 				signal?.removeEventListener("abort", onAbort);
 			}
 		},

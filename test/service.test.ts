@@ -66,9 +66,13 @@ async function fixture(name: string) {
 	);
 	await writeFile(path.join(repository, "file.txt"), "content\n");
 	await execFileAsync("git", ["add", "."], { cwd: repository });
-	await execFileAsync("git", ["commit", "--quiet", "-m", "initial"], {
-		cwd: repository,
-	});
+	await execFileAsync(
+		"git",
+		["-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "initial"],
+		{
+			cwd: repository,
+		},
+	);
 	const agentPath = path.join(root, "worker.md");
 	await writeFile(agentPath, "worker prompt\n");
 	const agentDigest = await digestFileResource(agentPath);

@@ -17,7 +17,9 @@ function fixture(name: string): string {
 }
 
 async function git(cwd: string, ...args: string[]): Promise<string> {
-	return (await execFileAsync("git", args, { cwd })).stdout.trim();
+	return (
+		await execFileAsync("git", ["-c", "commit.gpgsign=false", ...args], { cwd })
+	).stdout.trim();
 }
 
 /**
