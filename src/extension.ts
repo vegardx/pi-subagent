@@ -370,7 +370,6 @@ export default function piSubagentExtension(pi: ExtensionAPI): void {
 				service: runtime,
 				ctx,
 				sessionOwnerId: `pi-session:${ctx.sessionManager.getSessionId()}`,
-				getTrackedRunIds: () => sessionRunIds,
 				onDockPresenceChange(mounted) {
 					dockMounted = mounted;
 					void refreshFallbackWidget();

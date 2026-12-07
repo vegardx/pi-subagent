@@ -205,14 +205,15 @@ describe("Subagent live viewport & dock adapter", () => {
 		expect(lines.join("\n")).toContain("reviewer");
 		expect(lines.join("\n")).toContain("read src/auth.ts");
 
-		// Press `s` -> type "focus on jwt" -> Enter calls steer().
-		expect(viewport.handleInput("s")).toBe(true);
-		for (const ch of "focus on jwt") viewport.handleInput(ch);
+		// Type directly in the input box without entering a special mode -> Enter calls steer().
+		for (const ch of "focus on jwt") {
+			expect(viewport.handleInput(ch)).toBe(true);
+		}
 		viewport.handleInput("\r");
 		await Promise.resolve();
 		expect(steer).toHaveBeenCalledWith("focus on jwt");
 
-		// Transition to completed with handoff -> pressing `d` loads verified diff.
+		// Transition to completed with handoff -> typing `/diff` + Enter loads verified diff.
 		currentSummary = {
 			...summary,
 			status: "completed",
@@ -224,7 +225,8 @@ describe("Subagent live viewport & dock adapter", () => {
 		await Promise.resolve();
 		await Promise.resolve();
 
-		expect(viewport.handleInput("d")).toBe(true);
+		for (const ch of "/diff") viewport.handleInput(ch);
+		expect(viewport.handleInput("\r")).toBe(true);
 		await new Promise((resolve) => setTimeout(resolve, 0));
 		expect(readHandoffDiff).toHaveBeenCalledTimes(1);
 		expect(viewport.renderBody(90, 14, plainTheme()).join("\n")).toContain(
@@ -236,7 +238,7 @@ describe("Subagent live viewport & dock adapter", () => {
 		viewport.dispose();
 	});
 
-	it("registers with pi-dock over pi.events and exposes live session items", async () => {
+	it("registers with pi-dock over pi.events and shows only currently running runs", async () => {
 		const events = testEventBus();
 		let registeredProvider: { getItems: () => unknown[] } | undefined;
 		events.on("pi-dock:v1:register-provider", (raw) => {
@@ -259,9 +261,18 @@ describe("Subagent live viewport & dock adapter", () => {
 			createdAt: new Date(Date.now() - 845 * 3_600_000).toISOString(),
 			updatedAt: new Date(Date.now() - 844 * 3_600_000).toISOString(),
 		};
+		const completedThisSession: RunSummary = {
+			...summary,
+			runId: "run-done",
+			agentDisplayName: "finished-agent",
+			status: "completed",
+		};
 		const tracker = new LiveRunTracker("run-abc", "att-1", "Inspect probe.go");
 		const service = {
-			listRuns: async () => ({ runs: [summary, staleInterrupted], total: 2 }),
+			listRuns: async () => ({
+				runs: [summary, staleInterrupted, completedThisSession],
+				total: 3,
+			}),
 			getLiveState: (id: string) =>
 				id === "run-abc" ? tracker.snapshot() : undefined,
 			subscribe: () => () => {},
@@ -274,7 +285,6 @@ describe("Subagent live viewport & dock adapter", () => {
 			service,
 			ctx: { cwd: "/tmp" } as unknown as ExtensionContext,
 			sessionOwnerId: "pi-session:s1",
-			getTrackedRunIds: () => new Set(["run-abc"]),
 			onDockPresenceChange: (value) => {
 				mounted = value;
 			},
