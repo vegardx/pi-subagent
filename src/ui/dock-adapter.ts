@@ -83,17 +83,10 @@ export function attachSubagentDockBridge(options: {
 	readonly service: SubagentService;
 	readonly ctx: ExtensionContext;
 	readonly sessionOwnerId: string;
-	readonly getTrackedRunIds: () => ReadonlySet<string>;
 	readonly onDockPresenceChange: (mounted: boolean) => void;
 }): () => void {
-	const {
-		events,
-		service,
-		ctx,
-		sessionOwnerId,
-		getTrackedRunIds,
-		onDockPresenceChange,
-	} = options;
+	const { events, service, ctx, sessionOwnerId, onDockPresenceChange } =
+		options;
 	let cachedRuns: RunSummary[] = [];
 	let hostDispose: (() => void) | undefined;
 	let notifyTimer: ReturnType<typeof setTimeout> | undefined;
@@ -123,13 +116,10 @@ export function attachSubagentDockBridge(options: {
 		if (disposed) return;
 		try {
 			const page = await service.listRuns({ limit: 50 });
-			const tracked = getTrackedRunIds();
-			// Only show runs that are actively executing right now, or were launched
-			// during this live session (so you can inspect recent outputs/handoffs
-			// without ancient interrupted/historical runs crowding the dock).
-			const relevant = page.runs.filter(
-				(run) => isRunningNow(run) || tracked.has(run.runId),
-			);
+			// Keep the always-visible dock strictly to runs executing right now.
+			// Completed runs deliver their results directly to the main session
+			// and stay accessible in `/subagents` history without lingering below.
+			const relevant = page.runs.filter((run) => isRunningNow(run));
 			cachedRuns = relevant.slice(0, 12);
 			emitNotify(true);
 		} catch {

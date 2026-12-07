@@ -24,7 +24,6 @@ export interface LiveViewportHost {
 /** Mirror of `@vegardx/pi-dock`'s `DockViewport`. */
 export interface LiveSubagentViewport {
 	renderBody(width: number, height: number, theme: Theme): string[];
-	renderHint(width: number, theme: Theme): string;
 	handleInput(data: string): boolean;
 	dispose(): void;
 }
@@ -60,7 +59,7 @@ function wrapText(text: string, width: number): string[] {
 	return out;
 }
 
-function statusBadgeColor(status: RunSummary["status"]): ThemeColor {
+function statusColor(status: RunSummary["status"]): ThemeColor {
 	switch (status) {
 		case "active":
 		case "queued":
@@ -76,6 +75,11 @@ function statusBadgeColor(status: RunSummary["status"]): ThemeColor {
 	}
 }
 
+/**
+ * Full-screen live subagent viewport designed as a visual twin of the main Pi
+ * session: transcript above, direct-typing input box (`─── / > ▌ / ───`) with
+ * matching accent borders, and the matching 1-line status bar right underneath.
+ */
 export function createSubagentLiveViewport(options: {
 	readonly runId: string;
 	readonly service: SubagentService;
@@ -93,7 +97,6 @@ export function createSubagentLiveViewport(options: {
 	let autoFollow = true;
 	let lastMaxScroll = 0;
 
-	let inputMode: "none" | "steer" | "resume" = "none";
 	let inputBuffer = "";
 	let showingDiff = false;
 	let diffLines: string[] | undefined;
@@ -142,8 +145,9 @@ export function createSubagentLiveViewport(options: {
 
 	function buildTranscriptLines(width: number, theme: Theme): string[] {
 		if (showingDiff) {
-			if (loadingDiff)
+			if (loadingDiff) {
 				return [theme.fg("dim", "Loading verified handoff diff…")];
+			}
 			if (!diffLines || diffLines.length === 0) {
 				return [theme.fg("dim", "(empty diff)")];
 			}
@@ -231,57 +235,129 @@ export function createSubagentLiveViewport(options: {
 		return lines;
 	}
 
-	function renderHeader(width: number, theme: Theme): string {
+	function renderStatusLine(width: number, theme: Theme): string {
 		const name = summary?.agentDisplayName ?? runId.slice(0, 12);
-		const status = summary?.status ?? "active";
-		const modelStr = modelLabel;
 		const workspace = summary?.workspaceMode ?? "";
-		const tokens =
-			live && live.totalTokens > 0
-				? `${formatTokenCount(live.totalTokens)} tokens`
-				: "";
+		const leftLabel = workspace ? `${name} (${workspace})` : name;
+		const left = theme.fg("muted", leftLabel);
+
+		const status = summary?.status ?? "active";
+		const tokenCount = live?.totalTokens ?? summary?.usage?.totalTokens ?? 0;
+		const tokensPart =
+			tokenCount > 0 ? `${formatTokenCount(tokenCount)} tok` : "";
 		const startedAt =
 			live?.startedAt ??
 			(summary?.createdAt ? Date.parse(summary.createdAt) : Date.now());
-		const elapsed = formatElapsed(Date.now() - startedAt);
-		const meta = [modelStr, workspace, tokens, elapsed]
-			.filter(Boolean)
-			.join(" · ");
-		const left = `${theme.bold(theme.fg("text", name))}  ${theme.fg(statusBadgeColor(status), status)}`;
-		const right = meta ? theme.fg("dim", meta) : "";
-		if (!right) return truncateToWidth(left, width);
+		const endedAt = isRunning()
+			? Date.now()
+			: (live?.updatedAt ??
+				(summary?.updatedAt ? Date.parse(summary.updatedAt) : Date.now()));
+		const elapsedPart = formatElapsed(Math.max(0, endedAt - startedAt));
+		const handoffPart =
+			hasHandoff && !isRunning()
+				? showingDiff
+					? "/diff transcript · /export · /release"
+					: "/diff · /export · /release"
+				: "";
+
+		const segments: string[] = [];
+		if (handoffPart) segments.push(theme.fg("warning", handoffPart));
+		if (tokensPart) segments.push(theme.fg("muted", tokensPart));
+		if (modelLabel) segments.push(theme.fg("muted", modelLabel));
+		if (elapsedPart) segments.push(theme.fg("muted", elapsedPart));
+		segments.push(theme.bold(theme.fg(statusColor(status), status)));
+
+		const right = segments.join(theme.fg("muted", " | "));
 		const gap = Math.max(2, width - visibleWidth(left) - visibleWidth(right));
 		return truncateToWidth(`${left}${" ".repeat(gap)}${right}`, width);
 	}
 
-	function renderInlineActionBar(width: number, theme: Theme): string {
-		if (inputMode !== "none") {
-			const promptLabel = inputMode === "steer" ? "steer" : "resume on handoff";
-			return truncateToWidth(
-				`${theme.fg("accent", `> ${promptLabel}: `)}${theme.fg("text", inputBuffer)}${theme.inverse(" ")}`,
-				width,
-			);
+	function submitInput(): void {
+		const text = inputBuffer.trim();
+		inputBuffer = "";
+		if (!text) return;
+
+		if (text === "/stop" && isRunning()) {
+			void actions
+				.stop()
+				.then(() => host.notify("Stop requested.", "warning"))
+				.catch((error) =>
+					host.notify(
+						error instanceof Error ? error.message : String(error),
+						"error",
+					),
+				);
+			return;
 		}
-		if (hasHandoff && !isRunning()) {
-			const diffLabel = showingDiff ? "d transcript" : "d diff";
-			return truncateToWidth(
-				`${theme.fg("warning", "worktree handoff ready")}  ${theme.fg("dim", `${diffLabel} · e export patch · r resume · x release`)}`,
-				width,
-			);
+		if (text === "/diff" && hasHandoff && !isRunning()) {
+			showingDiff = !showingDiff;
+			scrollOffset = 0;
+			autoFollow = false;
+			if (showingDiff && !diffLines && !loadingDiff) {
+				loadingDiff = true;
+				void actions
+					.readHandoffDiff()
+					.then((patch) => {
+						diffLines = patch.split("\n");
+					})
+					.catch((error) => {
+						diffLines = [
+							`Error loading diff: ${error instanceof Error ? error.message : String(error)}`,
+						];
+					})
+					.finally(() => {
+						loadingDiff = false;
+						host.requestRender();
+					});
+			}
+			return;
 		}
-		if (isRunning()) {
-			return truncateToWidth(
-				theme.fg(
-					"dim",
-					`> press s to steer ${summary?.agentDisplayName ?? "agent"} · x stop`,
-				),
-				width,
-			);
+		if (text === "/export" && hasHandoff && !isRunning()) {
+			void actions
+				.exportHandoff()
+				.then((target) => host.notify(`Exported ${target}.`, "info"))
+				.catch((error) =>
+					host.notify(
+						error instanceof Error ? error.message : String(error),
+						"error",
+					),
+				);
+			return;
 		}
-		return truncateToWidth(
-			theme.fg("dim", "completed · press ↓ to switch sessions · esc main"),
-			width,
-		);
+		if (text === "/release" && hasHandoff && !isRunning()) {
+			void actions
+				.releaseWorkspace()
+				.then(() => {
+					hasHandoff = false;
+					showingDiff = false;
+					host.notify("Worktree released.", "info");
+					host.requestRender();
+				})
+				.catch((error) =>
+					host.notify(
+						error instanceof Error ? error.message : String(error),
+						"error",
+					),
+				);
+			return;
+		}
+
+		const op = isRunning()
+			? actions.steer(text)
+			: actions.resumeWithHandoff(text);
+		void op
+			.then(() => {
+				host.notify(
+					isRunning() ? "Sent to subagent." : "Resumed subagent.",
+					"info",
+				);
+			})
+			.catch((error) => {
+				host.notify(
+					error instanceof Error ? error.message : String(error),
+					"error",
+				);
+			});
 	}
 
 	return {
@@ -290,9 +366,14 @@ export function createSubagentLiveViewport(options: {
 			unsubLive();
 		},
 		renderBody(width: number, height: number, theme: Theme): string[] {
-			const header = renderHeader(width, theme);
-			const divider = theme.fg("borderMuted", "─".repeat(width));
-			const actionBar = renderInlineActionBar(width, theme);
+			// Match Pi's main prompt exactly: transcript above, then top border,
+			// live input line, bottom border, and 1-line status bar.
+			const border = theme.fg("borderAccent", "─".repeat(width));
+			const inputLine = truncateToWidth(
+				`${theme.fg("text", inputBuffer)}${theme.inverse(" ")}`,
+				width,
+			);
+			const statusLine = renderStatusLine(width, theme);
 
 			const contentHeight = Math.max(1, height - 4);
 			const transcript = buildTranscriptLines(width, theme);
@@ -305,83 +386,56 @@ export function createSubagentLiveViewport(options: {
 				scrollOffset,
 				scrollOffset + contentHeight,
 			);
-			const out: string[] = [header, divider];
+			const out: string[] = [];
 			for (let i = 0; i < contentHeight; i += 1) {
 				out.push(truncateToWidth(visible[i] ?? "", width));
 			}
-			out.push(divider);
-			out.push(actionBar);
+			out.push(border);
+			out.push(inputLine);
+			out.push(border);
+			out.push(statusLine);
 			return out;
 		},
-		renderHint(width: number, theme: Theme): string {
-			const scrollInfo =
-				lastMaxScroll > 0
-					? `${autoFollow ? "live" : `line ${scrollOffset + 1}/${lastMaxScroll + 1}`}`
-					: "";
-			const left =
-				inputMode !== "none"
-					? "enter send · esc cancel"
-					: "j/k/PgUp/PgDn scroll · s steer · ↓ switch sessions · esc back";
-			const right = scrollInfo ? theme.fg("dim", scrollInfo) : "";
-			if (!right) return truncateToWidth(theme.fg("dim", left), width);
-			const gap = Math.max(2, width - left.length - visibleWidth(right));
-			return truncateToWidth(
-				`${theme.fg("dim", left)}${" ".repeat(gap)}${right}`,
-				width,
-			);
-		},
 		handleInput(data: string): boolean {
-			if (inputMode !== "none") {
-				if (matchesKey(data, Key.escape)) {
-					inputMode = "none";
+			// Let ↓ step straight into the symmetric bottom session switcher
+			// (landing on this active row so ↑ steps up to `main`).
+			if (matchesKey(data, Key.down)) {
+				return false;
+			}
+			if (matchesKey(data, Key.escape)) {
+				if (inputBuffer.length > 0) {
 					inputBuffer = "";
 					return true;
 				}
-				if (matchesKey(data, Key.enter)) {
-					const text = inputBuffer.trim();
-					const mode = inputMode;
-					inputMode = "none";
-					inputBuffer = "";
-					if (text) {
-						const op =
-							mode === "steer"
-								? actions.steer(text)
-								: actions.resumeWithHandoff(text);
-						void op
-							.then(() => {
-								host.notify(
-									mode === "steer" ? "Steer queued." : "Resuming on handoff.",
-									"info",
-								);
-							})
-							.catch((error) => {
-								host.notify(
-									error instanceof Error ? error.message : String(error),
-									"error",
-								);
-							});
-					}
-					return true;
-				}
-				if (matchesKey(data, Key.backspace)) {
+				return false;
+			}
+			if (matchesKey(data, Key.enter)) {
+				submitInput();
+				return true;
+			}
+			if (matchesKey(data, Key.backspace)) {
+				if (inputBuffer.length > 0) {
 					inputBuffer = inputBuffer.slice(0, -1);
-					return true;
-				}
-				if (data.length === 1 && data >= " " && data !== "\x7f") {
-					inputBuffer += data;
-					return true;
 				}
 				return true;
 			}
-
-			if (data === "k" || matchesKey(data, Key.up)) {
-				autoFollow = false;
-				scrollOffset = Math.max(0, scrollOffset - 1);
-				return true;
+			if (matchesKey(data, Key.ctrl("c"))) {
+				if (inputBuffer.length > 0) {
+					inputBuffer = "";
+					return true;
+				}
+				return false;
 			}
-			if (data === "j") {
-				scrollOffset = Math.min(lastMaxScroll, scrollOffset + 1);
-				if (scrollOffset >= lastMaxScroll) autoFollow = true;
+			if (matchesKey(data, Key.ctrl("x")) && isRunning()) {
+				void actions
+					.stop()
+					.then(() => host.notify("Stop requested.", "warning"))
+					.catch((error) =>
+						host.notify(
+							error instanceof Error ? error.message : String(error),
+							"error",
+						),
+					);
 				return true;
 			}
 			if (matchesKey(data, Key.pageUp) || matchesKey(data, Key.ctrl("u"))) {
@@ -394,89 +448,15 @@ export function createSubagentLiveViewport(options: {
 				if (scrollOffset >= lastMaxScroll) autoFollow = true;
 				return true;
 			}
-			if (data === "G") {
-				autoFollow = true;
-				scrollOffset = lastMaxScroll;
+			if (matchesKey(data, Key.up) && inputBuffer.length === 0) {
+				autoFollow = false;
+				scrollOffset = Math.max(0, scrollOffset - 1);
 				return true;
 			}
-			if (data === "s" && isRunning()) {
-				inputMode = "steer";
-				inputBuffer = "";
+			if (data.length === 1 && data >= " " && data !== "\x7f") {
+				inputBuffer += data;
 				return true;
 			}
-			if (data === "x" && isRunning()) {
-				void actions
-					.stop()
-					.then(() => host.notify("Stop requested.", "warning"))
-					.catch((error) =>
-						host.notify(
-							error instanceof Error ? error.message : String(error),
-							"error",
-						),
-					);
-				return true;
-			}
-			if (hasHandoff && !isRunning()) {
-				if (data === "d") {
-					showingDiff = !showingDiff;
-					scrollOffset = 0;
-					autoFollow = false;
-					if (showingDiff && !diffLines && !loadingDiff) {
-						loadingDiff = true;
-						void actions
-							.readHandoffDiff()
-							.then((patch) => {
-								diffLines = patch.split("\n");
-							})
-							.catch((error) => {
-								diffLines = [
-									`Error loading diff: ${error instanceof Error ? error.message : String(error)}`,
-								];
-							})
-							.finally(() => {
-								loadingDiff = false;
-								host.requestRender();
-							});
-					}
-					return true;
-				}
-				if (data === "e") {
-					void actions
-						.exportHandoff()
-						.then((target) => host.notify(`Exported ${target}.`, "info"))
-						.catch((error) =>
-							host.notify(
-								error instanceof Error ? error.message : String(error),
-								"error",
-							),
-						);
-					return true;
-				}
-				if (data === "r") {
-					inputMode = "resume";
-					inputBuffer = "";
-					return true;
-				}
-				if (data === "x") {
-					void actions
-						.releaseWorkspace()
-						.then(() => {
-							hasHandoff = false;
-							showingDiff = false;
-							host.notify("Worktree released.", "info");
-							host.requestRender();
-						})
-						.catch((error) =>
-							host.notify(
-								error instanceof Error ? error.message : String(error),
-								"error",
-							),
-						);
-					return true;
-				}
-			}
-
-			// Return false for ↓ (focus bottom switcher) and Esc (pop/return to main).
 			return false;
 		},
 	};
