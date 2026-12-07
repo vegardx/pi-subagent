@@ -250,10 +250,20 @@ describe("Subagent live viewport & dock adapter", () => {
 			});
 		});
 
+		const staleInterrupted: RunSummary = {
+			...summary,
+			runId: "run-ancient",
+			ownerId: "pi-session:old",
+			agentDisplayName: "stale-agent",
+			status: "interrupted",
+			createdAt: new Date(Date.now() - 845 * 3_600_000).toISOString(),
+			updatedAt: new Date(Date.now() - 844 * 3_600_000).toISOString(),
+		};
 		const tracker = new LiveRunTracker("run-abc", "att-1", "Inspect probe.go");
 		const service = {
-			listRuns: async () => ({ runs: [summary], total: 1 }),
-			getLiveState: () => tracker.snapshot(),
+			listRuns: async () => ({ runs: [summary, staleInterrupted], total: 2 }),
+			getLiveState: (id: string) =>
+				id === "run-abc" ? tracker.snapshot() : undefined,
 			subscribe: () => () => {},
 			subscribeLive: () => () => {},
 		} as unknown as SubagentService;

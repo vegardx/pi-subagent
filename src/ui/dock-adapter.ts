@@ -66,13 +66,11 @@ function mapStatus(run: RunSummary): DockStatus {
 	}
 }
 
-function isLiveRun(run: RunSummary): boolean {
+function isRunningNow(run: RunSummary): boolean {
 	return (
 		run.status === "active" ||
 		run.status === "queued" ||
-		run.status === "stopping" ||
-		run.status === "interrupted" ||
-		run.status === "cleanup-blocked"
+		run.status === "stopping"
 	);
 }
 
@@ -126,13 +124,11 @@ export function attachSubagentDockBridge(options: {
 		try {
 			const page = await service.listRuns({ limit: 50 });
 			const tracked = getTrackedRunIds();
-			// Keep all live runs from this session + recent terminal runs launched in
-			// this session (or retained worktree handoffs) so switching back works.
+			// Only show runs that are actively executing right now, or were launched
+			// during this live session (so you can inspect recent outputs/handoffs
+			// without ancient interrupted/historical runs crowding the dock).
 			const relevant = page.runs.filter(
-				(run) =>
-					run.ownerId === sessionOwnerId ||
-					tracked.has(run.runId) ||
-					isLiveRun(run),
+				(run) => isRunningNow(run) || tracked.has(run.runId),
 			);
 			cachedRuns = relevant.slice(0, 12);
 			emitNotify(true);
@@ -144,12 +140,15 @@ export function attachSubagentDockBridge(options: {
 	function buildItems() {
 		return cachedRuns.map((run) => {
 			const live: LiveRunSnapshot | undefined = service.getLiveState(run.runId);
+			const running = isRunningNow(run);
 			const startedAt = live?.startedAt ?? Date.parse(run.createdAt);
-			const elapsed = formatElapsed(Date.now() - startedAt);
+			const endedAt = running
+				? Date.now()
+				: (live?.updatedAt ?? Date.parse(run.updatedAt));
+			const elapsed = formatElapsed(Math.max(0, endedAt - startedAt));
+			const tokenCount = live?.totalTokens ?? run.usage?.totalTokens ?? 0;
 			const tokens =
-				live && live.totalTokens > 0
-					? ` · ↓ ${formatTokenCount(live.totalTokens)} tokens`
-					: "";
+				tokenCount > 0 ? ` · ↓ ${formatTokenCount(tokenCount)} tokens` : "";
 			const summary =
 				live?.currentActivity ??
 				(run.retainedWorktree && run.status === "completed"
@@ -162,7 +161,7 @@ export function attachSubagentDockBridge(options: {
 				summary,
 				status: mapStatus(run),
 				metaRight: `${elapsed}${tokens}`,
-				live: isLiveRun(run),
+				live: running,
 				canOpenView: true,
 			};
 		});
