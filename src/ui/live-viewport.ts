@@ -1,6 +1,8 @@
 import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
 import {
 	Key,
+	Markdown,
+	type MarkdownTheme,
 	matchesKey,
 	truncateToWidth,
 	visibleWidth,
@@ -21,9 +23,18 @@ export interface LiveViewportHost {
 	notify(message: string, type?: "info" | "warning" | "error"): void;
 }
 
+export interface LiveViewportRenderContext {
+	readonly inputFocused: boolean;
+}
+
 /** Mirror of `@vegardx/pi-dock`'s `DockViewport`. */
 export interface LiveSubagentViewport {
-	renderBody(width: number, height: number, theme: Theme): string[];
+	renderBody(
+		width: number,
+		height: number,
+		theme: Theme,
+		context?: LiveViewportRenderContext,
+	): string[];
 	handleInput(data: string): boolean;
 	dispose(): void;
 }
@@ -38,25 +49,57 @@ export interface SubagentViewportActions {
 }
 
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
+const TOOL_NAME_COL = 8;
 
-function wrapText(text: string, width: number): string[] {
-	const max = Math.max(12, width);
-	const out: string[] = [];
-	for (const paragraph of text.split("\n")) {
-		if (paragraph.length === 0) {
-			out.push("");
-			continue;
-		}
-		let rest = paragraph;
-		while (rest.length > max) {
-			let split = rest.lastIndexOf(" ", max);
-			if (split <= 0) split = max;
-			out.push(rest.slice(0, split));
-			rest = rest.slice(split).trimStart();
-		}
-		out.push(rest);
-	}
-	return out;
+function markdownThemeFor(theme: Theme): MarkdownTheme {
+	const safeItalic = (text: string) =>
+		typeof theme.italic === "function" ? theme.italic(text) : text;
+	const safeUnderline = (text: string) =>
+		typeof theme.underline === "function" ? theme.underline(text) : text;
+	const safeStrike = (text: string) =>
+		typeof theme.strikethrough === "function"
+			? theme.strikethrough(text)
+			: text;
+	return {
+		heading: (text) => theme.bold(theme.fg("accent", text)),
+		link: (text) => theme.fg("accent", text),
+		linkUrl: (text) => theme.fg("dim", text),
+		code: (text) => theme.fg("accent", text),
+		codeBlock: (text) => text,
+		codeBlockBorder: (text) => theme.fg("borderMuted", text),
+		quote: (text) => theme.fg("muted", text),
+		quoteBorder: (text) => theme.fg("borderMuted", text),
+		hr: (text) => theme.fg("borderMuted", text),
+		listBullet: (text) => theme.fg("accent", text),
+		bold: (text) => theme.bold(text),
+		italic: safeItalic,
+		strikethrough: safeStrike,
+		underline: safeUnderline,
+	};
+}
+
+function renderMarkdownBlock(
+	text: string,
+	width: number,
+	theme: Theme,
+): string[] {
+	const md = new Markdown(text, 1, 0, markdownThemeFor(theme));
+	return md.render(Math.max(16, width));
+}
+
+function padRight(text: string, target: number): string {
+	const clipped = truncateToWidth(text, target);
+	const pad = Math.max(0, target - visibleWidth(clipped));
+	return `${clipped}${" ".repeat(pad)}`;
+}
+
+function composeColumns(left: string, right: string, width: number): string {
+	if (!right) return truncateToWidth(left, width);
+	const rightW = visibleWidth(right);
+	if (rightW + 2 >= width) return truncateToWidth(left, width);
+	const clippedLeft = truncateToWidth(left, Math.max(0, width - rightW - 2));
+	const gap = Math.max(2, width - visibleWidth(clippedLeft) - rightW);
+	return truncateToWidth(`${clippedLeft}${" ".repeat(gap)}${right}`, width);
 }
 
 function statusColor(status: RunSummary["status"]): ThemeColor {
@@ -77,8 +120,9 @@ function statusColor(status: RunSummary["status"]): ThemeColor {
 
 /**
  * Full-screen live subagent viewport designed as a visual twin of the main Pi
- * session: transcript above, direct-typing input box (`─── / > ▌ / ───`) with
- * matching accent borders, and the matching 1-line status bar right underneath.
+ * session: Markdown transcript and structured tool blocks above, direct-typing
+ * input box (`─── / > ▌ / ───`) with matching accent borders (hiding the block
+ * cursor when focus moves into the switcher), and matching 1-line status bar.
  */
 export function createSubagentLiveViewport(options: {
 	readonly runId: string;
@@ -146,10 +190,10 @@ export function createSubagentLiveViewport(options: {
 	function buildTranscriptLines(width: number, theme: Theme): string[] {
 		if (showingDiff) {
 			if (loadingDiff) {
-				return [theme.fg("dim", "Loading verified handoff diff…")];
+				return [` ${theme.fg("dim", "Loading verified handoff diff…")}`];
 			}
 			if (!diffLines || diffLines.length === 0) {
-				return [theme.fg("dim", "(empty diff)")];
+				return [` ${theme.fg("dim", "(empty diff)")}`];
 			}
 			return diffLines.map((line) => {
 				if (line.startsWith("+") && !line.startsWith("+++")) {
@@ -172,29 +216,33 @@ export function createSubagentLiveViewport(options: {
 
 		if (entries.length === 0) {
 			if (finalOutput) {
-				for (const line of wrapText(finalOutput, width - 2)) {
-					lines.push(truncateToWidth(theme.fg("text", line), width));
-				}
-				return lines;
+				return renderMarkdownBlock(finalOutput, width, theme);
 			}
 			const activity = live?.currentActivity ?? "Starting Gondolin VM…";
 			lines.push(
 				truncateToWidth(
-					`${theme.fg("accent", spinnerFrame)} ${theme.fg("muted", activity)}`,
+					` ${theme.fg("accent", spinnerFrame)} ${theme.fg("muted", activity)}`,
 					width,
 				),
 			);
 			return lines;
 		}
 
+		let previousKind: string | undefined;
 		for (const entry of entries) {
-			if (entry.kind === "assistant") {
-				for (const line of wrapText(entry.text, width - 2)) {
-					lines.push(truncateToWidth(theme.fg("text", line), width));
-				}
+			// Add clean vertical breathing space whenever switching between
+			// assistant prose and tool-execution blocks.
+			if (
+				previousKind !== undefined &&
+				(previousKind !== entry.kind || entry.kind === "assistant")
+			) {
 				lines.push("");
+			}
+
+			if (entry.kind === "assistant") {
+				lines.push(...renderMarkdownBlock(entry.text, width, theme));
 			} else if (entry.kind === "tool") {
-				const icon =
+				const statusIcon =
 					entry.status === "running"
 						? theme.fg("accent", spinnerFrame)
 						: entry.status === "done"
@@ -206,28 +254,47 @@ export function createSubagentLiveViewport(options: {
 						: entry.durationMs !== undefined
 							? formatElapsed(entry.durationMs)
 							: "";
-				const durPart = dur ? ` ${theme.fg("dim", `(${dur})`)}` : "";
-				lines.push(
-					truncateToWidth(
-						`${icon} ${theme.fg("muted", entry.summary)}${durPart}`,
-						width,
-					),
+				const right = dur
+					? `${statusIcon} ${theme.fg("dim", dur)}`
+					: statusIcon;
+				const toolTitle = theme.bold(
+					theme.fg("toolTitle", padRight(entry.toolName, TOOL_NAME_COL)),
 				);
+				const target = entry.target
+					? theme.fg(
+							entry.status === "running" ? "text" : "muted",
+							entry.target,
+						)
+					: "";
+				const left = ` ${toolTitle} ${target}`;
+				lines.push(composeColumns(left, right, width));
+
 				if (entry.outputTail && entry.status !== "done") {
-					const tailLines = entry.outputTail.split("\n").slice(-3);
+					const bar = theme.fg("borderMuted", "│");
+					const tailLines = entry.outputTail.split("\n").slice(-4);
 					for (const tail of tailLines) {
-						lines.push(truncateToWidth(`  ${theme.fg("dim", tail)}`, width));
+						lines.push(
+							truncateToWidth(`   ${bar} ${theme.fg("dim", tail)}`, width),
+						);
 					}
 				}
 			} else if (entry.kind === "note") {
-				lines.push(truncateToWidth(theme.fg("warning", entry.text), width));
+				lines.push(
+					truncateToWidth(` ${theme.fg("warning", entry.text)}`, width),
+				);
 			}
+			previousKind = entry.kind;
 		}
 
 		if (isRunning() && live?.phase === "thinking") {
+			if (lines.length > 0 && lines.at(-1) !== "") lines.push("");
+			const label =
+				typeof theme.italic === "function"
+					? theme.italic("Thinking…")
+					: "Thinking…";
 			lines.push(
 				truncateToWidth(
-					`${theme.fg("accent", spinnerFrame)} ${theme.fg("dim", "Thinking…")}`,
+					` ${theme.fg("accent", spinnerFrame)} ${theme.fg("dim", label)}`,
 					width,
 				),
 			);
@@ -268,8 +335,7 @@ export function createSubagentLiveViewport(options: {
 		segments.push(theme.bold(theme.fg(statusColor(status), status)));
 
 		const right = segments.join(theme.fg("muted", " | "));
-		const gap = Math.max(2, width - visibleWidth(left) - visibleWidth(right));
-		return truncateToWidth(`${left}${" ".repeat(gap)}${right}`, width);
+		return composeColumns(left, right, width);
 	}
 
 	function submitInput(): void {
@@ -365,12 +431,17 @@ export function createSubagentLiveViewport(options: {
 			unsubStatus();
 			unsubLive();
 		},
-		renderBody(width: number, height: number, theme: Theme): string[] {
-			// Match Pi's main prompt exactly: transcript above, then top border,
-			// live input line, bottom border, and 1-line status bar.
+		renderBody(
+			width: number,
+			height: number,
+			theme: Theme,
+			context?: LiveViewportRenderContext,
+		): string[] {
+			const inputFocused = context?.inputFocused ?? true;
 			const border = theme.fg("borderAccent", "─".repeat(width));
+			const cursor = inputFocused ? theme.inverse(" ") : "";
 			const inputLine = truncateToWidth(
-				`${theme.fg("text", inputBuffer)}${theme.inverse(" ")}`,
+				`${theme.fg("text", inputBuffer)}${cursor}`,
 				width,
 			);
 			const statusLine = renderStatusLine(width, theme);
@@ -397,8 +468,6 @@ export function createSubagentLiveViewport(options: {
 			return out;
 		},
 		handleInput(data: string): boolean {
-			// Let ↓ step straight into the symmetric bottom session switcher
-			// (landing on this active row so ↑ steps up to `main`).
 			if (matchesKey(data, Key.down)) {
 				return false;
 			}

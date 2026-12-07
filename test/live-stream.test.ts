@@ -200,10 +200,24 @@ describe("Subagent live viewport & dock adapter", () => {
 		});
 
 		await Promise.resolve();
-		const lines = viewport.renderBody(90, 14, plainTheme());
-		expect(lines).toHaveLength(14);
-		expect(lines.join("\n")).toContain("reviewer");
-		expect(lines.join("\n")).toContain("read src/auth.ts");
+		const focusedLines = viewport.renderBody(90, 14, plainTheme(), {
+			inputFocused: true,
+		});
+		expect(focusedLines).toHaveLength(14);
+		expect(focusedLines.join("\n")).toContain("reviewer");
+		expect(focusedLines.join("\n")).toContain("read");
+		expect(focusedLines.join("\n")).toContain("src/auth.ts");
+		// Input line renders cursor when focused and hides it when switcher is focused.
+		const cursorTheme = {
+			...plainTheme(),
+			inverse: (text: string) => `<CURSOR>${text}</CURSOR>`,
+		} as unknown as Theme;
+		expect(
+			viewport.renderBody(90, 14, cursorTheme, { inputFocused: true })[11],
+		).toContain("<CURSOR>");
+		expect(
+			viewport.renderBody(90, 14, cursorTheme, { inputFocused: false })[11],
+		).not.toContain("<CURSOR>");
 
 		// Type directly in the input box without entering a special mode -> Enter calls steer().
 		for (const ch of "focus on jwt") {
