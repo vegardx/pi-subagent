@@ -90,9 +90,12 @@
 		"vitest": "4.1.12"
 	},
 	"overrides": {
+		"cross-spawn": "^7.1.2",
+		"minimatch": "^11.0.10",
+		"ws": "^8.22.3",
 		"@earendil-works/pi-coding-agent": {
 			"undici": "^8.12.3",
-			"minimatch": "^11.0.0"
+			"minimatch": "^11.0.10"
 		}
 	}
 }
