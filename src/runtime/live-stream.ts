@@ -25,6 +25,7 @@ export type LiveEntry =
 			readonly kind: "tool";
 			readonly toolCallId: string;
 			readonly toolName: string;
+			readonly target?: string;
 			readonly summary: string;
 			readonly status: "running" | "done" | "error";
 			readonly startedAt: number;
@@ -60,20 +61,26 @@ function compactSingleLine(value: string, maxChars = 96): string {
 	return `${cleaned.slice(0, maxChars - 1)}…`;
 }
 
-export function summarizeToolCall(toolName: string, args: unknown): string {
-	if (!args || typeof args !== "object") return toolName;
+export function extractToolTarget(args: unknown): string | undefined {
+	if (!args || typeof args !== "object") return undefined;
 	const rec = args as Record<string, unknown>;
 	const candidate =
 		(typeof rec.command === "string" && rec.command) ||
 		(typeof rec.path === "string" && rec.path) ||
+		(typeof rec.pattern === "string" && rec.pattern) ||
 		(typeof rec.query === "string" && rec.query) ||
 		(typeof rec.ref === "string" && rec.ref) ||
 		(typeof rec.intent === "string" && rec.intent) ||
 		(Array.isArray(rec.paths) && typeof rec.paths[0] === "string"
 			? rec.paths.join(", ")
 			: "");
-	if (!candidate) return toolName;
-	return compactSingleLine(`${toolName} ${candidate}`, 88);
+	return candidate ? compactSingleLine(candidate, 120) : undefined;
+}
+
+export function summarizeToolCall(toolName: string, args: unknown): string {
+	const target = extractToolTarget(args);
+	if (!target) return toolName;
+	return compactSingleLine(`${toolName} ${target}`, 88);
 }
 
 function extractResultTail(result: unknown): string | undefined {
@@ -356,6 +363,7 @@ export class LiveRunTracker {
 						: `tool-${now}`;
 				const toolName =
 					typeof event.toolName === "string" ? event.toolName : "tool";
+				const target = extractToolTarget(event.args);
 				const summary = summarizeToolCall(toolName, event.args);
 				this.updatedAt = now;
 				this.phase = "tool";
@@ -365,6 +373,7 @@ export class LiveRunTracker {
 					kind: "tool",
 					toolCallId,
 					toolName,
+					...(target ? { target } : {}),
 					summary,
 					status: "running",
 					startedAt: now,
