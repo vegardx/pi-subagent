@@ -13,7 +13,6 @@ import {
 	stat,
 	unlink,
 } from "node:fs/promises";
-import net from "node:net";
 import path from "node:path";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
@@ -37,6 +36,7 @@ import {
 	WorktreeError,
 } from "../workspace/worktree.js";
 import { OperationRecordSchema } from "./operation-index.js";
+import { acquirePortLease, type PortRange } from "./port-lease.js";
 import {
 	acquireRunLease,
 	type RunLease,
@@ -128,49 +128,15 @@ function pinKey(ownerId: string, runId: string): string {
 		.digest("hex");
 }
 
-function retentionPort(root: string): number {
-	const value = createHash("sha256").update(root).digest().readUInt32BE(0);
-	return 40_000 + (value % 2_000);
-}
+const RETENTION_LEASE_PORTS: PortRange = { base: 40_000, span: 2_000 };
 
 async function bindRetentionLease(root: string): Promise<() => Promise<void>> {
-	const server = net.createServer((socket) => socket.destroy());
-	try {
-		await new Promise<void>((resolve, reject) => {
-			const onError = (error: NodeJS.ErrnoException) => {
-				server.off("listening", onListening);
-				reject(error);
-			};
-			const onListening = () => {
-				server.off("error", onError);
-				resolve();
-			};
-			server.once("error", onError);
-			server.once("listening", onListening);
-			server.listen({
-				host: "127.0.0.1",
-				port: retentionPort(root),
-				exclusive: true,
-			});
-		});
-	} catch (error) {
-		server.close();
-		if ((error as NodeJS.ErrnoException).code === "EADDRINUSE") {
-			throw new RetentionLeaseUnavailableError();
-		}
-		throw error;
-	}
-	server.on("error", () => {});
-	server.unref();
-	let released = false;
-	return async () => {
-		if (released) return;
-		released = true;
-		if (!server.listening) return;
-		await new Promise<void>((resolve, reject) => {
-			server.close((error) => (error ? reject(error) : resolve()));
-		});
-	};
+	const lease = await acquirePortLease({
+		subject: root,
+		range: RETENTION_LEASE_PORTS,
+	});
+	if (!lease) throw new RetentionLeaseUnavailableError();
+	return () => lease.release();
 }
 
 async function syncDirectory(directory: string): Promise<void> {

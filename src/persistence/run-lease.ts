@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
 	chmod,
 	mkdir,
@@ -8,7 +8,6 @@ import {
 	rename,
 	stat,
 } from "node:fs/promises";
-import net from "node:net";
 import path from "node:path";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
@@ -20,6 +19,7 @@ import {
 	RunIdSchema,
 } from "../contracts.js";
 import { PersistenceCorruptionError } from "./journal.js";
+import { acquirePortLease, type PortRange } from "./port-lease.js";
 
 const MAX_RECORD_BYTES = 16 * 1024;
 
@@ -59,49 +59,8 @@ export class RunLeaseFencedError extends Error {
 	}
 }
 
-function leasePort(root: string, runId: RunId): number {
-	const value = createHash("sha256")
-		.update(root)
-		.update("\0")
-		.update(runId)
-		.digest()
-		.readUInt32BE(0);
-	return 20_000 + (value % 20_000);
-}
-
-async function bind(port: number): Promise<net.Server | undefined> {
-	const server = net.createServer((socket) => socket.destroy());
-	try {
-		await new Promise<void>((resolve, reject) => {
-			const onError = (error: NodeJS.ErrnoException) => {
-				server.off("listening", onListening);
-				reject(error);
-			};
-			const onListening = () => {
-				server.off("error", onError);
-				resolve();
-			};
-			server.once("error", onError);
-			server.once("listening", onListening);
-			server.listen({ host: "127.0.0.1", port, exclusive: true });
-		});
-		server.on("error", () => {});
-		server.unref();
-		return server;
-	} catch (error) {
-		server.close();
-		if ((error as NodeJS.ErrnoException).code === "EADDRINUSE")
-			return undefined;
-		throw error;
-	}
-}
-
-async function close(server: net.Server): Promise<void> {
-	if (!server.listening) return;
-	await new Promise<void>((resolve, reject) =>
-		server.close((error) => (error ? reject(error) : resolve())),
-	);
-}
+/** Below the ports pi-workflow's run leases use. */
+const RUN_LEASE_PORTS: PortRange = { base: 10_000, span: 10_000 };
 
 async function syncDirectory(directory: string): Promise<void> {
 	const handle = await open(directory, "r");
@@ -149,11 +108,15 @@ export async function acquireRunLease(options: {
 	await mkdir(options.root, { recursive: true, mode: 0o700 });
 	await chmod(options.root, 0o700);
 	const root = await realpath(options.root);
-	const port = leasePort(root, options.runId);
-	const server = await bind(port);
-	if (!server) throw new RunLeaseUnavailableError(options.runId);
 	const recordPath = path.join(root, `${options.runId}.lease.json`);
+	const lease = await acquirePortLease({
+		subject: `${root}\0${options.runId}`,
+		range: RUN_LEASE_PORTS,
+		previous: (await readRecord(recordPath)) ?? "none",
+	});
+	if (!lease) throw new RunLeaseUnavailableError(options.runId);
 	try {
+		// Read again now that no other process can be writing it.
 		const existing = await readRecord(recordPath);
 		const record: RunLeaseRecord = {
 			schema: "pi-subagent-run-lease",
@@ -163,7 +126,7 @@ export async function acquireRunLease(options: {
 			generation: (existing?.generation ?? 0) + 1,
 			pid: process.pid,
 			processStartedAt: performance.timeOrigin,
-			port,
+			port: lease.port,
 			acquiredAt: new Date().toISOString(),
 		};
 		const temporary = `${recordPath}.${process.pid}.${record.leaseId}.tmp`;
@@ -177,26 +140,22 @@ export async function acquireRunLease(options: {
 		await rename(temporary, recordPath);
 		await syncDirectory(root);
 
-		let releasePromise: Promise<void> | undefined;
 		return {
 			record,
 			async assertCurrent() {
 				const current = await readRecord(recordPath);
 				if (
-					!server.listening ||
+					!lease.isHeld() ||
 					current?.leaseId !== record.leaseId ||
 					current.generation !== record.generation
 				) {
 					throw new RunLeaseFencedError(options.runId);
 				}
 			},
-			release() {
-				releasePromise ??= close(server);
-				return releasePromise;
-			},
+			release: () => lease.release(),
 		};
 	} catch (error) {
-		await close(server);
+		await lease.release();
 		throw error;
 	}
 }
