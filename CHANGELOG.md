@@ -20,6 +20,9 @@ at an earlier contract revision is quarantined, not read.
 
 - Gondolin 0.15.0 (was 0.14.0) with guest image `alpine-base:0.5.0`. A VM now
   ends when the process that started it dies, instead of running on.
+- Run leases use ports 10000–19999, clear of pi-workflow's, and name the run
+  they hold. Two unrelated runs, or a run and any program on the same port, no
+  longer refuse each other with "run lease unavailable".
 - Creating a Git repository below `/workspace` fails with `EPERM`; clone or
   initialize under `/tmp`. A worktree with a nested repository or a modified
   `.git` pointer is retained and refused by name instead of captured.
