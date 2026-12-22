@@ -35,7 +35,7 @@ describe("package contract", () => {
 		expect(packageJson.types).toBe("./dist/index.d.ts");
 		expect(packageJson.engines?.node).toBe(">=23.6.0");
 		expect(packageJson.dependencies?.["@earendil-works/gondolin"]).toBe(
-			"0.14.0",
+			"0.15.0",
 		);
 		expect(
 			packageJson.peerDependencies?.["@earendil-works/pi-coding-agent"],

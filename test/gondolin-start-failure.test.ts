@@ -108,7 +108,7 @@ describe("Gondolin start failures", () => {
 			tmpfs: {},
 		});
 		expect(GUEST_ROOTFS_BYTES).toBe(4 * 1024 * 1024 * 1024);
-		expect(GUEST_IMAGE_SELECTOR).toBe("alpine-base:0.4.0");
+		expect(GUEST_IMAGE_SELECTOR).toBe("alpine-base:0.5.0");
 	});
 
 	it("uses the launch's own start timeout in the message", async () => {

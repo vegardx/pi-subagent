@@ -109,7 +109,7 @@ export async function driveNativeSession(options: {
 			throw new Error(`ambient resources leaked: ${JSON.stringify(resources)}`);
 		}
 
-		const modelId = options.modelId ?? "gpt-5.6-luna";
+		const modelId = options.modelId ?? "gpt-6-luna";
 		const resolvedModel = await resolveExactPiModel(options.modelRuntime, {
 			provider: "github-copilot",
 			id: modelId,
