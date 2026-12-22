@@ -23,6 +23,8 @@ at an earlier contract revision is quarantined, not read.
 
 ### Changed
 
+- Resuming a run that its seat's exit or crash interrupted no longer needs or
+  consumes `limits.resumes`. Runtime, token, and cost budgets still apply.
 - Gondolin 0.15.0 (was 0.14.0) with guest image `alpine-base:0.5.0`. A VM now
   ends when the process that started it dies, instead of running on.
 - Run leases use ports 10000–19999, clear of pi-workflow's, and name the run
