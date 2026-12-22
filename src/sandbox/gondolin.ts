@@ -56,10 +56,9 @@ export const GONDOLIN_VERSION: string = (
 ).version;
 /**
  * The guest image every attempt boots, pinned by its immutable versioned ref.
- * `alpine-base:0.4.0` is the image released with Gondolin 0.14.0; the tmpfs
- * option and VFS chmod forwarding need an image of that line.
+ * `alpine-base:0.5.0` is the image released with Gondolin 0.15.0.
  */
-export const GUEST_IMAGE_SELECTOR = "alpine-base:0.4.0";
+export const GUEST_IMAGE_SELECTOR = "alpine-base:0.5.0";
 const DEFAULT_CPUS = 1;
 /**
  * Virtual size of each attempt's root disk. The root disk is a per-VM qcow2

@@ -829,10 +829,10 @@ async function qualifyForegroundService(): Promise<string> {
 		sha256: agentHash,
 		defaultModel: {
 			provider: "github-copilot",
-			id: "gpt-5.6-luna",
+			id: "gpt-6-luna",
 			thinking: "low" as const,
 		},
-		allowedModels: ["github-copilot/gpt-5.6-luna:low"],
+		allowedModels: ["github-copilot/gpt-6-luna:low"],
 		tools: ["read"],
 		preloadSkills: ["qualification-skill"],
 		contextScopes: ["project" as const],
@@ -854,7 +854,7 @@ async function qualifyForegroundService(): Promise<string> {
 			maxSlots: 1,
 		}),
 		sandbox: {
-			packageVersion: "0.14.0",
+			packageVersion: GONDOLIN_VERSION,
 			imageSha256: canonicalSha256("qualification-image"),
 			mountPolicySha256: canonicalSha256("qualification-mount"),
 			networkPolicySha256: canonicalSha256("qualification-network"),
@@ -935,7 +935,7 @@ async function qualifyForegroundService(): Promise<string> {
 			maxSlots: 1,
 		}),
 		sandbox: {
-			packageVersion: "0.14.0",
+			packageVersion: GONDOLIN_VERSION,
 			imageSha256: canonicalSha256("qualification-image"),
 			mountPolicySha256: canonicalSha256("qualification-mount"),
 			networkPolicySha256: canonicalSha256("qualification-network"),
@@ -974,10 +974,10 @@ async function qualifyAttemptRunner(): Promise<string> {
 		sha256: agentHash,
 		defaultModel: {
 			provider: "github-copilot",
-			id: "gpt-5.6-luna",
+			id: "gpt-6-luna",
 			thinking: "low" as const,
 		},
-		allowedModels: ["github-copilot/gpt-5.6-luna:low"],
+		allowedModels: ["github-copilot/gpt-6-luna:low"],
 		tools: ["read"],
 		preloadSkills: [],
 		contextScopes: [],
@@ -1040,7 +1040,7 @@ async function qualifyAttemptRunner(): Promise<string> {
 			baselineSha256: workspaceIdentity,
 		},
 		sandbox: {
-			packageVersion: "0.14.0",
+			packageVersion: GONDOLIN_VERSION,
 			imageSha256: canonicalSha256("qualification-image"),
 			mountPolicySha256: canonicalSha256("qualification-mount"),
 			networkPolicySha256: canonicalSha256("qualification-network"),
@@ -1142,10 +1142,9 @@ async function qualifyNativeSessions(): Promise<string> {
 	const modelRuntime = await ModelRuntime.create();
 	const available = await modelRuntime.getAvailable();
 	const modelAvailable = available.some(
-		(model) =>
-			model.provider === "github-copilot" && model.id === "gpt-5.6-luna",
+		(model) => model.provider === "github-copilot" && model.id === "gpt-6-luna",
 	);
-	assert(modelAvailable, "github-copilot/gpt-5.6-luna is not authenticated");
+	assert(modelAvailable, "github-copilot/gpt-6-luna is not authenticated");
 	const drives = await Promise.all([
 		driveNativeSession({
 			label: "native-a",
@@ -1181,9 +1180,21 @@ async function main() {
 	await check("global VM capacity lease", qualifyGlobalCapacity);
 	await check("production Gondolin adapter", qualifyProductionAdapter);
 	await check("warm checkpoint boot", qualifyWarmCheckpoint);
-	await check("production native attempt runner", qualifyAttemptRunner);
-	await check("foreground SubagentService", qualifyForegroundService);
-	await check("concurrent native AgentSessions", qualifyNativeSessions);
+	const modelChecks: [string, () => Promise<string>][] = [
+		["production native attempt runner", qualifyAttemptRunner],
+		["foreground SubagentService", qualifyForegroundService],
+		["concurrent native AgentSessions", qualifyNativeSessions],
+	];
+	for (const [name, run] of modelChecks) {
+		if (process.argv.includes("--no-model")) {
+			checks.push({
+				name,
+				status: "blocked",
+				durationMs: 0,
+				details: "Calls a paid model; not run with --no-model.",
+			});
+		} else await check(name, run);
+	}
 	const summary = checks.reduce<Record<CheckStatus, number>>(
 		(result, item) => {
 			result[item.status]++;

@@ -18,6 +18,8 @@ at an earlier contract revision is quarantined, not read.
 
 ### Changed
 
+- Gondolin 0.15.0 (was 0.14.0) with guest image `alpine-base:0.5.0`. A VM now
+  ends when the process that started it dies, instead of running on.
 - Creating a Git repository below `/workspace` fails with `EPERM`; clone or
   initialize under `/tmp`. A worktree with a nested repository or a modified
   `.git` pointer is retained and refused by name instead of captured.

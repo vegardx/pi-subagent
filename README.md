@@ -314,7 +314,7 @@ with the qualified Gondolin/QEMU stack.
 - [Implementation research](docs/research.md)
 - [Research source ledger](docs/research-sources.md)
 - [Implementation plan](docs/implementation-plan.md)
-- [macOS arm64 Gondolin qualification](docs/qualification/gondolin-darwin-arm64.md)
+- [macOS arm64 Gondolin qualification](docs/qualification/gondolin-0.15.0-darwin-arm64.md)
 - [Roadmap](docs/roadmap.md)
 
 ## Relationship to pi-workflow

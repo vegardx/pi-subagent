@@ -64,27 +64,10 @@ function refuseGitMetadata(context: VfsHookContext): void {
  * entry leads to. That holds for the worktree's own pointer and equally for a
  * repository nested below it, which Git enters to report its state.
  */
-class GitMetadataGuard extends SandboxVfsProvider {
-	constructor(provider: VirtualProvider) {
-		super(provider, { before: refuseGitMetadata });
-	}
-
-	// Gondolin runs no hook for `symlink`, and a link is as good as a directory.
-	override symlink(target: string, path: string, type?: string) {
-		if (namesGitMetadata(path)) {
-			return Promise.reject(new GitMetadataWriteError(path));
-		}
-		return super.symlink(target, path, type);
-	}
-
-	override symlinkSync(target: string, path: string, type?: string) {
-		if (namesGitMetadata(path)) throw new GitMetadataWriteError(path);
-		return super.symlinkSync(target, path, type);
-	}
-}
-
 export function withGitMetadataGuard(
 	provider: VirtualProvider,
 ): VirtualProvider {
-	return new GitMetadataGuard(provider) as unknown as VirtualProvider;
+	return new SandboxVfsProvider(provider, {
+		before: refuseGitMetadata,
+	}) as unknown as VirtualProvider;
 }
