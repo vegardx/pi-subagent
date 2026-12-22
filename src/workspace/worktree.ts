@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
+	lstat,
 	mkdir,
 	open,
 	readdir,
@@ -222,6 +223,108 @@ async function git(
 	}
 }
 
+/** A checkout the guest may have written to, and the repository that owns it. */
+type GuestCheckout = { repositoryRoot: string; path: string };
+
+/**
+ * The checkout's Git directory as the repository itself records it.
+ *
+ * Never read from the checkout: its `.git` file is inside the guest's mount,
+ * and Git executes filters named by whatever configuration that file leads to.
+ */
+async function trustedGitDirectory(checkout: GuestCheckout): Promise<string> {
+	const common = (
+		await git(checkout.repositoryRoot, [
+			"rev-parse",
+			"--path-format=absolute",
+			"--git-common-dir",
+		])
+	)
+		.toString("utf8")
+		.trim();
+	const registrations = path.join(common, "worktrees");
+	const pointer = path.join(checkout.path, ".git");
+	for (const entry of await readdir(registrations)) {
+		const directory = path.join(registrations, entry);
+		const registered = await readFile(
+			path.join(directory, "gitdir"),
+			"utf8",
+		).catch(() => undefined);
+		if (registered === undefined) continue;
+		if (path.resolve(directory, registered.trim()) !== pointer) continue;
+		const metadata = await lstat(pointer);
+		const content = metadata.isFile() ? await readFile(pointer, "utf8") : "";
+		const target = /^gitdir: (.+)\n?$/u.exec(content)?.[1];
+		if (
+			target === undefined ||
+			path.resolve(checkout.path, target) !== directory
+		) {
+			throw new WorktreeError("worktree Git pointer was modified");
+		}
+		return directory;
+	}
+	throw new WorktreeError("worktree is not registered with its repository");
+}
+
+/** Host Git over a guest-written checkout, bound to its trusted Git directory. */
+async function checkoutGit(
+	checkout: GuestCheckout,
+	args: readonly string[],
+): Promise<Buffer> {
+	return git(checkout.path, [
+		`--git-dir=${await trustedGitDirectory(checkout)}`,
+		`--work-tree=${checkout.path}`,
+		...args,
+	]);
+}
+
+/**
+ * Working-tree status that never enters a nested repository: Git would run
+ * that repository's own filters to compare its files.
+ */
+async function checkoutStatus(checkout: GuestCheckout): Promise<Buffer> {
+	return checkoutGit(checkout, [
+		"status",
+		"--porcelain=v1",
+		"-z",
+		"--ignore-submodules=dirty",
+	]);
+}
+
+/**
+ * Refuses a populated repository nested in the checkout. A hand-off records
+ * only its commit id, so its files would be lost, and `git add` enters it.
+ */
+async function assertNoNestedRepository(
+	checkout: GuestCheckout,
+): Promise<void> {
+	const staged = (
+		await checkoutGit(checkout, ["ls-files", "--stage", "-z"])
+	).toString("utf8");
+	for (const entry of staged.split("\0")) {
+		if (!entry.startsWith("160000 ")) continue;
+		const relative = entry.slice(entry.indexOf("\t") + 1);
+		try {
+			await lstat(path.join(checkout.path, relative, ".git"));
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT" || code === "ENOTDIR") continue;
+			throw error;
+		}
+		throw new WorktreeError(
+			`worktree contains a nested Git repository: ${relative}`,
+		);
+	}
+}
+
+function guestCheckout(record: WorktreeRecord): GuestCheckout {
+	return { repositoryRoot: record.repositoryRoot, path: record.worktreePath };
+}
+
+function snapshotCheckout(record: SnapshotRecord): GuestCheckout {
+	return { repositoryRoot: record.repositoryRoot, path: record.snapshotPath };
+}
+
 function exceededOutputBuffer(error: unknown): boolean {
 	const cause = (error as { cause?: { code?: unknown } }).cause;
 	return cause?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
@@ -420,14 +523,16 @@ export async function captureWorktreeHandoff(
 		throw new WorktreeError("worktree path identity mismatch");
 	}
 	const worktreeRoot = (
-		await git(record.worktreePath, ["rev-parse", "--show-toplevel"])
+		await checkoutGit(guestCheckout(record), ["rev-parse", "--show-toplevel"])
 	)
 		.toString("utf8")
 		.trim();
-	const branch = (await git(record.worktreePath, ["branch", "--show-current"]))
+	const branch = (
+		await checkoutGit(guestCheckout(record), ["branch", "--show-current"])
+	)
 		.toString("utf8")
 		.trim();
-	const head = (await git(record.worktreePath, ["rev-parse", "HEAD"]))
+	const head = (await checkoutGit(guestCheckout(record), ["rev-parse", "HEAD"]))
 		.toString("utf8")
 		.trim();
 	if (
@@ -445,18 +550,24 @@ export async function captureWorktreeHandoff(
 		// is foreign; refuse before touching the worktree history.
 		throw new WorktreeError("handoff ref already exists");
 	}
-	await git(record.worktreePath, ["add", "-A"]);
-	const staged = await git(record.worktreePath, ["diff", "--cached", "--quiet"])
+	await assertNoNestedRepository(guestCheckout(record));
+	await checkoutGit(guestCheckout(record), ["add", "-A"]);
+	await assertNoNestedRepository(guestCheckout(record));
+	const staged = await checkoutGit(guestCheckout(record), [
+		"diff",
+		"--cached",
+		"--quiet",
+	])
 		.then(() => false)
 		.catch(() => true);
 	if (!staged) throw new WorktreeNoChangesError();
 	// The hand-off is squashed onto the baseline whatever commit the worktree
 	// started at, so it stays exactly one commit on the repository HEAD.
-	const tree = (await git(record.worktreePath, ["write-tree"]))
+	const tree = (await checkoutGit(guestCheckout(record), ["write-tree"]))
 		.toString("utf8")
 		.trim();
 	const baselineTree = (
-		await git(record.worktreePath, [
+		await checkoutGit(guestCheckout(record), [
 			"rev-parse",
 			"--verify",
 			`${record.baselineHead}^{tree}`,
@@ -470,7 +581,7 @@ export async function captureWorktreeHandoff(
 		);
 	}
 	const handoffCommit = (
-		await git(record.worktreePath, [
+		await checkoutGit(guestCheckout(record), [
 			"commit-tree",
 			tree,
 			"-p",
@@ -481,7 +592,7 @@ export async function captureWorktreeHandoff(
 	)
 		.toString("utf8")
 		.trim();
-	await git(record.worktreePath, [
+	await checkoutGit(guestCheckout(record), [
 		"update-ref",
 		`refs/heads/${record.branch}`,
 		handoffCommit,
@@ -718,22 +829,20 @@ export async function removeCleanWorktree(
 	if (canonicalWorktree !== record.worktreePath) {
 		throw new WorktreeError("worktree path identity mismatch");
 	}
-	const status = await git(record.worktreePath, [
-		"status",
-		"--porcelain=v1",
-		"-z",
-	]);
+	const status = await checkoutStatus(guestCheckout(record));
 	if (status.byteLength > 0)
 		throw new WorktreeError("dirty worktree is retained");
 	const worktreeRoot = (
-		await git(record.worktreePath, ["rev-parse", "--show-toplevel"])
+		await checkoutGit(guestCheckout(record), ["rev-parse", "--show-toplevel"])
 	)
 		.toString("utf8")
 		.trim();
-	const branch = (await git(record.worktreePath, ["branch", "--show-current"]))
+	const branch = (
+		await checkoutGit(guestCheckout(record), ["branch", "--show-current"])
+	)
 		.toString("utf8")
 		.trim();
-	const head = (await git(record.worktreePath, ["rev-parse", "HEAD"]))
+	const head = (await checkoutGit(guestCheckout(record), ["rev-parse", "HEAD"]))
 		.toString("utf8")
 		.trim();
 	if (
@@ -743,8 +852,16 @@ export async function removeCleanWorktree(
 	) {
 		throw new WorktreeError("worktree cleanup identity mismatch");
 	}
+	await assertNoNestedRepository(guestCheckout(record));
 	await lease.assertCurrent();
-	await git(record.repositoryRoot, ["worktree", "remove", record.worktreePath]);
+	// Forced because Git's own cleanliness check enters nested repositories; the
+	// checks above already proved there is nothing to lose.
+	await git(record.repositoryRoot, [
+		"worktree",
+		"remove",
+		"--force",
+		record.worktreePath,
+	]);
 }
 
 export async function releaseWorktreeBranch(
@@ -834,17 +951,21 @@ export async function observeWorktree(
 	try {
 		const canonicalWorktree = await realpath(record.worktreePath);
 		const worktreeRoot = (
-			await git(record.worktreePath, ["rev-parse", "--show-toplevel"])
+			await checkoutGit(guestCheckout(record), ["rev-parse", "--show-toplevel"])
 		)
 			.toString("utf8")
 			.trim();
 		const branch = (
-			await git(record.worktreePath, ["branch", "--show-current"])
+			await checkoutGit(guestCheckout(record), ["branch", "--show-current"])
 		)
 			.toString("utf8")
 			.trim();
 		const head = (
-			await git(record.worktreePath, ["rev-parse", "--verify", "HEAD"])
+			await checkoutGit(guestCheckout(record), [
+				"rev-parse",
+				"--verify",
+				"HEAD",
+			])
 		)
 			.toString("utf8")
 			.trim();
@@ -856,11 +977,7 @@ export async function observeWorktree(
 		) {
 			return { state: "unknown", reason: "worktree identity mismatch" };
 		}
-		const status = await git(record.worktreePath, [
-			"status",
-			"--porcelain=v1",
-			"-z",
-		]);
+		const status = await checkoutStatus(guestCheckout(record));
 		return { state: status.byteLength > 0 ? "dirty" : "clean" };
 	} catch {
 		return { state: "unknown", reason: "worktree inspection failed" };
@@ -1022,17 +1139,24 @@ export async function removeReadOnlySnapshot(
 			throw new WorktreeError("snapshot path identity mismatch");
 		}
 		const root = (
-			await git(record.snapshotPath, ["rev-parse", "--show-toplevel"])
+			await checkoutGit(snapshotCheckout(record), [
+				"rev-parse",
+				"--show-toplevel",
+			])
 		)
 			.toString("utf8")
 			.trim();
 		const branch = (
-			await git(record.snapshotPath, ["branch", "--show-current"])
+			await checkoutGit(snapshotCheckout(record), ["branch", "--show-current"])
 		)
 			.toString("utf8")
 			.trim();
 		const head = (
-			await git(record.snapshotPath, ["rev-parse", "--verify", "HEAD"])
+			await checkoutGit(snapshotCheckout(record), [
+				"rev-parse",
+				"--verify",
+				"HEAD",
+			])
 		)
 			.toString("utf8")
 			.trim();
@@ -1043,18 +1167,16 @@ export async function removeReadOnlySnapshot(
 		) {
 			throw new WorktreeError("snapshot identity mismatch");
 		}
-		const status = await git(record.snapshotPath, [
-			"status",
-			"--porcelain=v1",
-			"-z",
-		]);
+		const status = await checkoutStatus(snapshotCheckout(record));
 		if (status.byteLength > 0) {
 			throw new WorktreeError("modified snapshot is retained");
 		}
+		await assertNoNestedRepository(snapshotCheckout(record));
 		await lease.assertCurrent();
 		await git(record.repositoryRoot, [
 			"worktree",
 			"remove",
+			"--force",
 			record.snapshotPath,
 		]);
 	} else if (

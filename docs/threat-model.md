@@ -82,6 +82,12 @@ are therefore security-critical. The Pi agent directory, host home, runtime
 store, unrelated repositories, and unrestricted common Git metadata are not
 mounted.
 
+Git executes filters and monitors named in repository configuration, so a
+`.git` entry the guest controls would be host code execution once the host
+captures the worktree. Two independent layers prevent it: the mount refuses
+guest changes to `.git`, and host Git never follows the checkout's own pointer
+or a repository nested in it.
+
 The sandbox does not prevent an agent from deleting every file in its own
 private worktree. That is acceptable: the host baseline and handoff lifecycle
 must make the damage reviewable and recoverable.

@@ -6,6 +6,22 @@ The project keeps no backwards compatibility: an incompatible public contract or
 persisted format fails explicitly instead of migrating. Persisted state written
 at an earlier contract revision is quarantined, not read.
 
+## Unreleased
+
+### Security
+
+- A writing attempt can no longer make the host run its commands through Git.
+  The guest could replace the worktree's `.git` pointer, or nest a repository,
+  whose configuration named a filter that the host's capture then executed. The
+  guest is now refused every change to a path named `.git`, and host Git over
+  an attempt's checkout is bound to the Git directory the repository records.
+
+### Changed
+
+- Creating a Git repository below `/workspace` fails with `EPERM`; clone or
+  initialize under `/tmp`. A worktree with a nested repository or a modified
+  `.git` pointer is retained and refused by name instead of captured.
+
 ## 0.21.0
 
 Contract revision 13. Revision 12 state is quarantined, not read.
