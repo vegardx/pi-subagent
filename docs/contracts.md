@@ -450,7 +450,9 @@ run with no resumes left; the session and workspace revalidation of a plain
 resume also applies, and a repository HEAD that moved since the hand-off's
 baseline fails as "workspace changed before resume". A consumer that resumes
 an implementer once should launch it with `limits.resumes: 1`, the default the
-`subagent` tool uses; each resume, plain or at a hand-off, consumes one. The
+`subagent` tool uses; each resume, plain or at a hand-off, consumes one, except
+a plain resume after `seat-interruption`: the seat ending is not the attempt's
+failure, so it is allowed at `limits.resumes: 0` and consumes none. The
 operator surfaces do not offer this resume; it is service-only. A run that
 carries a hand-off refuses `retry`, which would start over without it.
 

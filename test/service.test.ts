@@ -1219,79 +1219,111 @@ describe("foreground subagent service", () => {
 		expect(summary?.retryAt).toBeDefined();
 	});
 
-	it("resumes an interrupted session as a fresh attempt", async () => {
-		let attempts = 0;
-		let resumedRuntimeMs = 0;
-		let retainedSession = "";
-		let dataRoot = "";
-		const data = await serviceFor("resume", async (input) => {
-			attempts++;
-			if (attempts === 2)
-				resumedRuntimeMs = input.plan.limits.cumulativeRuntimeMs;
-			if (attempts === 1) {
-				const manager = SessionManager.create(
-					"/workspace",
-					path.join(dataRoot, "state", "sessions", "retained"),
+	it.each([
+		{ code: "seat-interruption" as const, resumes: 0, allowed: true },
+		{ code: "unknown" as const, resumes: 1, allowed: true },
+		{ code: "unknown" as const, resumes: 0, allowed: false },
+	])(
+		"resumes after $code with $resumes resumes left: $allowed",
+		async ({ code, resumes, allowed }) => {
+			let attempts = 0;
+			let resumedRuntimeMs = 0;
+			let retainedSession = "";
+			let dataRoot = "";
+			const data = await serviceFor(
+				`resume-${code}-${resumes}`,
+				async (input) => {
+					attempts++;
+					if (attempts === 2)
+						resumedRuntimeMs = input.plan.limits.cumulativeRuntimeMs;
+					if (attempts === 1) {
+						const manager = SessionManager.create(
+							"/workspace",
+							path.join(dataRoot, "state", "sessions", "retained"),
+						);
+						manager.appendMessage({
+							role: "user",
+							content: [{ type: "text", text: "resume fixture" }],
+							timestamp: Date.now(),
+						});
+						const header = manager.getHeader();
+						retainedSession = manager.getSessionFile() ?? "";
+						if (!header || !retainedSession) {
+							throw new Error("retained session fixture missing");
+						}
+						await writeFile(
+							retainedSession,
+							`${[header, ...manager.getEntries()]
+								.map((entry) => JSON.stringify(entry))
+								.join("\n")}\n`,
+						);
+						await input.journal.append("session-started", {
+							sessionId: manager.getSessionId(),
+							sessionFile: retainedSession,
+						});
+					}
+					return {
+						result:
+							attempts === 1
+								? {
+										...result(input.plan.runId, "interrupted"),
+										failure: {
+											code,
+											origin: "service" as const,
+											retry: "resume" as const,
+											message: "interrupted",
+											guidance: "resume",
+										},
+									}
+								: result(input.plan.runId, "completed"),
+						output: "",
+						sessionFile:
+							attempts === 1 ? retainedSession : input.resumeSessionFile,
+						handoff: undefined,
+						structuredOutput: undefined,
+						error: attempts === 1 ? "interrupted" : undefined,
+					};
+				},
+			);
+			dataRoot = data.root;
+			const client = data.service.forOwner({ id: "owner-a" });
+			const preflight = await client.preflight({
+				...data.request,
+				limits: { ...data.request.limits, retries: 0, resumes },
+			});
+			const initial = await client.launch(
+				preflight.preflightId,
+				preflight.identitySha256,
+			);
+			expect((await client.wait(initial.runId)).result.status).toBe(
+				"interrupted",
+			);
+			expect((await client.listRuns()).runs[0]?.resumable).toBe(allowed);
+			if (!allowed) {
+				await expect(client.resume(initial.runId)).rejects.toThrow(
+					"resume budget exhausted",
 				);
-				manager.appendMessage({
-					role: "user",
-					content: [{ type: "text", text: "resume fixture" }],
-					timestamp: Date.now(),
-				});
-				const header = manager.getHeader();
-				retainedSession = manager.getSessionFile() ?? "";
-				if (!header || !retainedSession) {
-					throw new Error("retained session fixture missing");
-				}
-				await writeFile(
-					retainedSession,
-					`${[header, ...manager.getEntries()]
-						.map((entry) => JSON.stringify(entry))
-						.join("\n")}\n`,
-				);
-				await input.journal.append("session-started", {
-					sessionId: manager.getSessionId(),
-					sessionFile: retainedSession,
-				});
+				return;
 			}
-			return {
-				result: result(
-					input.plan.runId,
-					attempts === 1 ? "interrupted" : "completed",
-				),
-				output: "",
-				sessionFile: attempts === 1 ? retainedSession : input.resumeSessionFile,
-				handoff: undefined,
-				structuredOutput: undefined,
-				error: attempts === 1 ? "interrupted" : undefined,
-			};
-		});
-		dataRoot = data.root;
-		const client = data.service.forOwner({ id: "owner-a" });
-		const preflight = await client.preflight(data.request);
-		const initial = await client.launch(
-			preflight.preflightId,
-			preflight.identitySha256,
-		);
-		expect((await client.wait(initial.runId)).result.status).toBe(
-			"interrupted",
-		);
-		const resumed = await client.resume(initial.runId);
-		expect(resumed.attemptId).not.toBe(initial.attemptId);
-		expect((await client.wait(initial.runId)).result.status).toBe("completed");
-		const history = await (
-			await AttemptRecordStore.open(
-				path.join(data.root, "state", "attempt-records"),
-			)
-		).list(initial.runId);
-		expect(history.map((attempt) => attempt.kind)).toEqual([
-			"initial",
-			"resume",
-		]);
-		expect(resumedRuntimeMs).toBe(
-			data.request.limits.cumulativeRuntimeMs - 100,
-		);
-	});
+			const resumed = await client.resume(initial.runId);
+			expect(resumed.attemptId).not.toBe(initial.attemptId);
+			expect((await client.wait(initial.runId)).result.status).toBe(
+				"completed",
+			);
+			const history = await (
+				await AttemptRecordStore.open(
+					path.join(data.root, "state", "attempt-records"),
+				)
+			).list(initial.runId);
+			expect(history.map((attempt) => attempt.kind)).toEqual([
+				"initial",
+				"resume",
+			]);
+			expect(resumedRuntimeMs).toBe(
+				data.request.limits.cumulativeRuntimeMs - 100,
+			);
+		},
+	);
 
 	it("abandons an interrupted run and removes recovery authority", async () => {
 		const data = await serviceFor("abandon", async (input) => ({

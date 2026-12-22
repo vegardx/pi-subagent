@@ -531,13 +531,23 @@ function retryPlan(
 	return { ...draft, identitySha256: canonicalSha256(draft) };
 }
 
+function endedWithSeat(failure: RunResult["failure"]): boolean {
+	return failure?.code === "seat-interruption";
+}
+
 function resumePlan(
 	current: AgentLaunchPlan,
 	result: AttemptExecutionResult,
 	ordinal: number,
 	continueFromHandoff: boolean,
 ): AgentLaunchPlan {
-	if (current.limits.resumes < 1) throw new Error("resume budget exhausted");
+	// The seat ending says nothing about the attempt, so continuing after it
+	// spends none of the caller's resumes. Runtime, tokens, and cost still bind.
+	const seatEnded =
+		!continueFromHandoff && endedWithSeat(result.result.failure);
+	if (!seatEnded && current.limits.resumes < 1) {
+		throw new Error("resume budget exhausted");
+	}
 	// Continuing from a hand-off follows a terminal result, not an interruption,
 	// so the failure disposition does not apply to it.
 	if (!continueFromHandoff && result.result.failure?.retry !== "resume") {
@@ -578,7 +588,7 @@ function resumePlan(
 				? {}
 				: { totalTokens: remainingTokens }),
 			cost: remainingCost,
-			resumes: current.limits.resumes - 1,
+			resumes: current.limits.resumes - (seatEnded ? 0 : 1),
 		},
 	};
 	return { ...draft, identitySha256: canonicalSha256(draft) };
@@ -1323,7 +1333,10 @@ export async function createSubagentService(options: {
 				maxArtifactBytes: input.rootPlan.limits.outputBytes,
 				maxTotalBytes:
 					input.rootPlan.limits.outputBytes *
-					(input.rootPlan.limits.retries + input.rootPlan.limits.resumes + 1),
+					Math.max(
+						input.ordinal,
+						input.rootPlan.limits.retries + input.rootPlan.limits.resumes + 1,
+					),
 				lease,
 			});
 			const runRecord =
@@ -1670,7 +1683,8 @@ export async function createSubagentService(options: {
 			run.status === "interrupted" &&
 			run.result?.sessionFile !== undefined &&
 			run.result.result.failure?.retry === "resume" &&
-			run.plan.limits.resumes > 0 &&
+			(run.plan.limits.resumes > 0 ||
+				endedWithSeat(run.result.result.failure)) &&
 			remainingRuntime >= 1_000 &&
 			(remainingTokens === undefined || remainingTokens >= 1) &&
 			remainingCost > 0;
