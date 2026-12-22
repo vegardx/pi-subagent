@@ -265,6 +265,8 @@ Using bounded disposable fixtures:
 - unknown failures fail closed to reconciliation rather than transient retry;
 - only manual and elapsed-backoff classifications enter retry; only seat
   interruption with a retained session enters resume;
+- a dropped connection is retried inside the attempt for about three minutes,
+  then classified `provider-transient`; an unfinished answer never completes one;
 - transient retry delay grows exponentially from durable attempt ordinal and is
   capped at five minutes;
 - numerical output, log, event, artifact, cumulative runtime, retry, resume,

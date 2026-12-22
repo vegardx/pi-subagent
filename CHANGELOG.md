@@ -16,6 +16,11 @@ at an earlier contract revision is quarantined, not read.
   guest is now refused every change to a path named `.git`, and host Git over
   an attempt's checkout is bound to the Git directory the repository records.
 
+### Fixed
+
+- An answer that a dropped connection or the output limit cut short no longer
+  counts as completed work.
+
 ### Changed
 
 - Gondolin 0.15.0 (was 0.14.0) with guest image `alpine-base:0.5.0`. A VM now
@@ -26,6 +31,9 @@ at an earlier contract revision is quarantined, not read.
 - Creating a Git repository below `/workspace` fails with `EPERM`; clone or
   initialize under `/tmp`. A worktree with a nested repository or a modified
   `.git` pointer is retained and refused by name instead of captured.
+- An attempt retries a dropped connection or a busy provider for about three
+  minutes inside its own VM and conversation. If that fails it ends as
+  `provider-transient`, with a 30 s retry delay.
 
 ## 0.21.0
 
