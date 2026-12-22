@@ -144,6 +144,10 @@ containment must prevent traversal and symlink escape beyond the selected root.
 
 The host owns Git branch/worktree operations and authoritative handoff capture.
 The VM does not receive unrestricted access to the repository's common Git dir.
+The guest may read a `.git` entry in its mount but is refused (`EPERM`) any
+change to one, at any depth. Host Git over an attempt's checkout names the Git
+directory the repository itself registered, never the one the checkout's `.git`
+file points to, and does not enter nested repositories.
 A workspace that must start from earlier work names that hand-off commit as
 `startAt`; the host checks the attempt's worktree out at it (or, read-only,
 mounts a detached host checkout of it) and squashes the final tree into one

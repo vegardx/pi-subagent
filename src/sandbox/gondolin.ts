@@ -36,6 +36,7 @@ import {
 	GUEST_DEPENDENCY_ROOT,
 	planDependencyDirectories,
 } from "./dependencies.js";
+import { withGitMetadataGuard } from "./git-guard.js";
 import {
 	createGondolinTools,
 	GUEST_CACHE_HOME,
@@ -448,7 +449,10 @@ export async function createGondolinAttemptSandbox(options: {
 	if (options.readOnly) {
 		workspaceProvider = new ReadonlyProvider(realProvider);
 	} else {
-		const budgeted = withWriteBudget(realProvider, options.workspaceWriteBytes);
+		const budgeted = withWriteBudget(
+			withGitMetadataGuard(realProvider),
+			options.workspaceWriteBytes,
+		);
 		workspaceProvider = budgeted.provider;
 		writeBudget = budgeted.budget;
 	}

@@ -8,6 +8,7 @@ import {
 	rename,
 	rm,
 	symlink,
+	utimes,
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -223,6 +224,89 @@ describe("worktree lifecycle", () => {
 		);
 		expect(await missing(record.worktreePath)).toBe(false);
 		await lease.release();
+	});
+});
+
+/** A clean filter that leaves a marker, so execution is observable. */
+async function markerFilter(root: string) {
+	const marker = path.join(root, "executed");
+	const command = path.join(root, "filter.sh");
+	await writeFile(command, `#!/bin/sh\necho ran >> "${marker}"\ncat\n`);
+	await chmod(command, 0o755);
+	return { marker, command };
+}
+
+describe("a worktree the guest tampered with", () => {
+	async function attempt(name: string) {
+		const repositoryRoot = await repository(name);
+		const managerRoot = fixture(`${name}-manager`);
+		const outside = fixture(`${name}-outside`);
+		await mkdir(outside, { recursive: true });
+		const lease = await acquireRunLease({
+			root: path.join(managerRoot, "leases"),
+			runId: "run_tampered",
+		});
+		const record = await createAttemptWorktree({
+			root: managerRoot,
+			runId: "run_tampered",
+			attemptId: "attempt_tampered",
+			workspace: await preflightWorkspace({
+				cwd: repositoryRoot,
+				mode: "worktree",
+			}),
+			lease,
+		});
+		return { record, lease, ...(await markerFilter(outside)) };
+	}
+
+	it("never runs a filter from a replaced .git pointer", async () => {
+		const { record, lease, marker, command } = await attempt("pointer");
+		const tree = record.worktreePath;
+		await git(tree, "init", "--quiet", "--separate-git-dir=evil", "decoy");
+		await git(path.join(tree, "decoy"), "config", "filter.z.clean", command);
+		await writeFile(path.join(tree, ".git"), "gitdir: ./evil\n");
+		await writeFile(path.join(tree, ".gitattributes"), "* filter=z\n");
+		await writeFile(path.join(tree, "file.txt"), "changed!\n");
+		// The setup is only a test if plain Git does run the filter.
+		await git(tree, "--work-tree=.", "add", "file.txt");
+		expect(await missing(marker)).toBe(false);
+		await rm(marker);
+
+		expect(await observeWorktree(record)).toMatchObject({ state: "unknown" });
+		await expect(
+			finalizeWorktreeHandoff(record, "test: capture", lease),
+		).rejects.toThrow("worktree Git pointer was modified");
+		expect(await missing(marker)).toBe(true);
+		expect(await missing(tree)).toBe(false);
+	});
+
+	it("never runs a filter from a nested repository and retains its files", async () => {
+		const { record, lease, marker, command } = await attempt("nested");
+		const nested = path.join(record.worktreePath, "nested");
+		await mkdir(nested);
+		await git(nested, "init", "--quiet");
+		await git(nested, "config", "user.name", "Guest");
+		await git(nested, "config", "user.email", "guest@example.invalid");
+		await writeFile(path.join(nested, "x"), "x\n");
+		await git(nested, "add", ".");
+		await git(nested, "commit", "--quiet", "-m", "nested");
+		await git(nested, "config", "filter.z.clean", command);
+		await writeFile(path.join(nested, ".gitattributes"), "* filter=z\n");
+		// Same size, so Git has to hash the file to compare it.
+		await writeFile(path.join(nested, "x"), "y\n");
+		await utimes(path.join(nested, "x"), 1, 1);
+		await git(nested, "status");
+		expect(await missing(marker)).toBe(false);
+		await rm(marker);
+
+		for (let pass = 0; pass < 2; pass += 1) {
+			await expect(
+				finalizeWorktreeHandoff(record, "test: capture", lease),
+			).rejects.toThrow("nested Git repository: nested");
+			expect(await observeWorktree(record)).toMatchObject({ state: "dirty" });
+		}
+		expect(await missing(marker)).toBe(true);
+		expect(await missing(path.join(nested, "x"))).toBe(false);
 	});
 });
 
