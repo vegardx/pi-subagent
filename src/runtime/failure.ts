@@ -3,6 +3,7 @@ import {
 	VmCapacityExhaustedError,
 	vmCapacityExhaustedMessage,
 } from "../sandbox/capacity.js";
+import { ModelTurnError } from "./model-turn.js";
 
 const MAX_MESSAGE_BYTES = 4096;
 /**
@@ -11,6 +12,11 @@ const MAX_MESSAGE_BYTES = 4096;
  * it per attempt ordinal up to the 300 s ceiling.
  */
 export const CAPACITY_RETRY_AFTER_MS = 30_000;
+/**
+ * The retry delay after a provider failure that outlasted the attempt's own
+ * retries, so another second would not help.
+ */
+export const PROVIDER_RETRY_AFTER_MS = 30_000;
 
 function boundedMessage(error: unknown): string {
 	const raw = error instanceof Error ? error.message : String(error);
@@ -164,6 +170,21 @@ export function classifyAttemptFailure(options: {
 		);
 	}
 	if (
+		options.error instanceof ModelTurnError &&
+		options.error.reason === "transient"
+	) {
+		return failure(
+			"provider-transient",
+			"provider",
+			"backoff",
+			message,
+			"The connection or provider stayed unavailable through the attempt's own retries; retry once it is back.",
+			PROVIDER_RETRY_AFTER_MS,
+		);
+	}
+	if (
+		(options.error instanceof ModelTurnError &&
+			options.error.reason === "cut-off") ||
 		normalized.includes("structured output") ||
 		normalized.includes("final_answer") ||
 		normalized.includes("repair exhausted")

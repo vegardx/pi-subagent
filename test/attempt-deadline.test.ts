@@ -3,11 +3,8 @@ import path from "node:path";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ArtifactStore } from "../src/artifacts/store.js";
-import type { AgentLaunchPlan } from "../src/launch-contracts.js";
 import { RunJournal } from "../src/persistence/journal.js";
 import { acquireRunLease } from "../src/persistence/run-lease.js";
-import type { DiscoveredAgent } from "../src/preflight/agents.js";
-import { canonicalSha256 } from "../src/preflight/canonical.js";
 import { runNativeAttempt } from "../src/runtime/attempt.js";
 import { createAttemptDeadline } from "../src/runtime/deadline.js";
 import {
@@ -17,10 +14,13 @@ import {
 } from "../src/sandbox/capacity.js";
 import {
 	createGondolinAttemptSandbox,
-	type GondolinAttemptSandbox,
 	GondolinSandboxError,
-	GUEST_ROOTFS_POLICY,
 } from "../src/sandbox/gondolin.js";
+import {
+	attemptAgent,
+	attemptPlan,
+	fakeSandbox,
+} from "./support/attempt-fixtures.js";
 
 vi.mock("../src/sandbox/gondolin.js", async (importOriginal) => ({
 	...(await importOriginal<typeof import("../src/sandbox/gondolin.js")>()),
@@ -70,134 +70,8 @@ vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => {
 	};
 });
 
-const hash = "a".repeat(64);
 const runId = "run_deadline";
 const ATTEMPT_TIMEOUT_MS = 1_000;
-
-function plan(): AgentLaunchPlan {
-	const draft = {
-		schema: "pi-subagent-launch" as const,
-		contractRevision: 13 as const,
-		operationId: "operation",
-		ownerId: "owner",
-		runId,
-		attemptId: "attempt_deadline",
-		agent: "worker",
-		agentDisplayName: "Worker",
-		agentPrompt: "Worker prompt",
-		agentSource: "/agent",
-		agentSha256: hash,
-		agentScope: "global" as const,
-		task: { goal: "goal", context: [], instructions: ["instruction"] },
-		contextMode: "fresh" as const,
-		model: {
-			provider: "github-copilot",
-			id: "gpt-5.6-luna",
-			thinking: "low" as const,
-		},
-		modelSource: "request" as const,
-		modelAdmission: "exact" as const,
-		cwd: "/workspace" as const,
-		tools: ["read"],
-		preloadSkills: [],
-		contextScopes: [],
-		resources: [
-			{
-				kind: "agent" as const,
-				name: "worker",
-				source: "/agent",
-				sha256: hash,
-			},
-			{ kind: "tool" as const, name: "read", source: "builtin", sha256: hash },
-		],
-		workspace: {
-			mode: "read-only" as const,
-			hostPathSha256: hash,
-			baselineSha256: hash,
-		},
-		sandbox: {
-			backend: "gondolin" as const,
-			packageVersion: "0.14.0",
-			imageSha256: hash,
-			mountPolicySha256: hash,
-			networkPolicySha256: hash,
-			capacityPolicySha256: hash,
-			rootfsPolicySha256: hash,
-			memoryBytes: 1024 * 1024 * 1024,
-			guestDiskBytes: 1024,
-			workspaceWriteBytes: 0,
-		},
-		network: {
-			mode: "public-egress" as const,
-			blockInternalRanges: true as const,
-		},
-		limits: {
-			cumulativeRuntimeMs: 60_000,
-			attemptTimeoutMs: ATTEMPT_TIMEOUT_MS,
-			totalTokens: 1000,
-			cost: 1,
-			outputBytes: 1024,
-			workspaceWriteBytes: 0,
-			retries: 0,
-			resumes: 0,
-		},
-	};
-	return { ...draft, identitySha256: canonicalSha256(draft) };
-}
-
-const agent: DiscoveredAgent = {
-	name: "worker",
-	displayName: "Worker",
-	source: "/agent",
-	sha256: hash,
-	defaultModel: {
-		provider: "github-copilot",
-		id: "gpt-5.6-luna",
-		thinking: "low",
-	},
-	allowedModels: ["github-copilot/gpt-5.6-luna:low"],
-	tools: ["read"],
-	preloadSkills: [],
-	contextScopes: [],
-	workspaceModes: ["read-only"],
-	limitCeiling: plan().limits,
-	memoryCeilingBytes: 1024 * 1024 * 1024,
-	prompt: "Worker prompt",
-	scope: "global",
-};
-
-function fakeSandbox(): GondolinAttemptSandbox {
-	let closed = false;
-	const close = async () => {
-		closed = true;
-	};
-	return {
-		record: {
-			backend: "gondolin",
-			packageVersion: "0.14.0",
-			vmId: "vm-deadline",
-			hostPid: 1,
-			hostProcessIdentity:
-				{} as GondolinAttemptSandbox["record"]["hostProcessIdentity"],
-			capacityLeaseId: "lease",
-			capacitySlot: 0,
-			workspace: "/workspace",
-			readOnly: true,
-			memory: "1024M",
-			cpus: 1,
-			rootfs: GUEST_ROOTFS_POLICY,
-			dependencies: { bound: [], skipped: [] },
-			boot: { mode: "cold", warmup: "disabled" },
-			startedAt: new Date().toISOString(),
-		},
-		vm: {} as GondolinAttemptSandbox["vm"],
-		tools: {} as GondolinAttemptSandbox["tools"],
-		writeBudget: undefined,
-		isClosed: () => closed,
-		close,
-		cancel: close,
-	};
-}
 
 async function attempt(
 	overrides: { capacity?: VmCapacityManager; signal?: AbortSignal } = {},
@@ -215,8 +89,8 @@ async function attempt(
 		lease,
 	});
 	return runNativeAttempt({
-		plan: plan(),
-		agent,
+		plan: attemptPlan({ runId, attemptTimeoutMs: ATTEMPT_TIMEOUT_MS }),
+		agent: attemptAgent,
 		workspacePath: root,
 		modelRuntime: {} as ModelRuntime,
 		capacity: overrides.capacity ?? ({} as VmCapacityManager),

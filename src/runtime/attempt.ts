@@ -61,6 +61,7 @@ import {
 	executeBoundedHostTool,
 	type HostToolDeclaration,
 } from "./host-tools.js";
+import { MODEL_RETRY, requireFinishedTurn } from "./model-turn.js";
 import { createFinalAnswerController } from "./structured-output.js";
 
 const MAX_INLINE_OUTPUT_BYTES = 32 * 1024;
@@ -438,7 +439,7 @@ export async function runNativeAttempt(options: {
 		await options.journal.append("sandbox-started", sandbox.record);
 		const settingsManager = SettingsManager.inMemory({
 			compaction: { enabled: false },
-			retry: { enabled: false },
+			retry: MODEL_RETRY,
 		});
 		const loader = new DefaultResourceLoader({
 			cwd: options.workspacePath,
@@ -704,6 +705,15 @@ export async function runNativeAttempt(options: {
 		});
 		await session.prompt(firstPrompt);
 		if (finalAnswer) {
+			// Asking for the answer again cannot repair a failed provider.
+			const requireAnswerable = () => {
+				runSignal.throwIfAborted();
+				if (session && finalAnswer.getValue() === undefined)
+					requireFinishedTurn(session.messages, baselineMessageIndex, {
+						allowCutOff: true,
+					});
+			};
+			requireAnswerable();
 			for (
 				let repair = 0;
 				repair < 2 && finalAnswer.getValue() === undefined;
@@ -712,6 +722,7 @@ export async function runNativeAttempt(options: {
 				await session.prompt(
 					"The task is incomplete. Call final_answer exactly once with a value matching the required schema. Do not return the answer as ordinary text.",
 				);
+				requireAnswerable();
 			}
 			structuredOutput = finalAnswer.getValue();
 			if (structuredOutput === undefined) {
@@ -720,6 +731,8 @@ export async function runNativeAttempt(options: {
 		}
 		await session.agent.waitForIdle();
 		runSignal.throwIfAborted();
+		if (structuredOutput === undefined)
+			requireFinishedTurn(session.messages, baselineMessageIndex);
 		await stopBudgetSteering();
 		collectedUsage = subtractUsage(usage(session), baselineUsage);
 		const rawOutput =
